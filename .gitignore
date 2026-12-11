@@ -1,4 +1,6 @@
 usbdisplay
+engine.o
+FL2000Display.app/
 tools/probe
 tools/i2c_id
 tools/nightshade_status

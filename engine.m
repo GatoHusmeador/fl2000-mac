@@ -1,0 +1,676 @@
+// FL2000 engine: bring-up of an FL2000 + IT66121 adapter, a virtual display, ScreenCaptureKit
+// capture and libusb streaming. See engine.h.
+//
+// Independent implementation. Register addresses and step order come from reading the
+// documentation and source of github.com/klogg/fl2000_drm (GPL-2.0); because this follows that
+// driver's programming sequence, this project is released under GPL-2.0 (see LICENSE).
+// No code or binaries from the vendor's drivers are used or included.
+//
+// Never touches: 0x8000 (read-to-clear status), the SPI/EEPROM bits in CTRL2 (0x8064) and
+// CTRL3 (0x8088), or any HDCP/DDC registers. Output is DVI signalling (no infoframes, no audio).
+#include "engine.h"
+#include <libusb.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <arm_neon.h>
+#include <mach/mach_time.h>
+#include <mach/mach.h>
+#include <mach/thread_policy.h>
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+
+static int verbose = 0;
+static int io_err = 0;                 // set on any failed register access
+static libusb_device_handle *h;
+static libusb_context *ctx;
+
+// ---------------- FL2000 registers (vendor control transfers) ----------------
+#define R_I2C_SC 0x8020
+#define R_I2C_RD 0x8024
+#define R_I2C_WR 0x8028
+#define R_PLL 0x802C
+#define R_ACLK 0x803C
+#define R_RST 0x8048
+#define R_PXCLK 0x8004
+#define R_HS1 0x8008
+#define R_HS2 0x800C
+#define R_VS1 0x8010
+#define R_VS2 0x8014
+#define R_CTRL3 0x8088
+#define R_USB_LPM 0x0070
+#define R_USB_CTRL 0x0078
+
+static uint32_t fl_rd(uint16_t reg) {
+    if (io_err) return 0;
+    unsigned char b[4];
+    int r = libusb_control_transfer(h, 0xC0, 0x40, 0, reg, b, 4, 1000);
+    if (r != 4) { fprintf(stderr, "read 0x%04x failed (%d)\n", reg, r); io_err = 1; return 0; }
+    return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24;
+}
+static void fl_wr(uint16_t reg, uint32_t v) {
+    if (io_err) return;
+    if (verbose) printf("    W 0x%04x <- 0x%08x\n", reg, v);
+    unsigned char b[4] = {v, v >> 8, v >> 16, v >> 24};
+    int r = libusb_control_transfer(h, 0x40, 0x41, 0, reg, b, 4, 1000);
+    if (r != 4) { fprintf(stderr, "write 0x%04x failed (%d)\n", reg, r); io_err = 1; }
+}
+static void fl_upd(uint16_t reg, uint32_t mask, uint32_t val) {
+    uint32_t cur = fl_rd(reg);
+    fl_wr(reg, (cur & ~mask) | (val & mask));
+}
+
+// ---------------- I2C to the bridge through the FL2000 command engine ----------------
+#define SC_DONE (1u << 31)
+#define SC_STATUS (0xFu << 24)
+#define SC_DETECT_BITS ((1u << 28) | (1u << 30))
+#define BRIDGE 0x4c
+
+static uint32_t i2c_dword(int read, unsigned off, uint32_t data) {
+    if (!read) fl_wr(R_I2C_WR, data);
+    uint32_t cmd = SC_DETECT_BITS | BRIDGE | (read ? 1u << 7 : 0) | (off << 8);
+    uint32_t st = 0;
+    fl_wr(R_I2C_SC, cmd);
+    for (int i = 0; i < 200 && !io_err; i++) {
+        usleep(5000);
+        st = fl_rd(R_I2C_SC);
+        if (st & SC_DONE) break;
+    }
+    if (io_err) return 0;
+    if (!(st & SC_DONE) || (st & SC_STATUS)) { fprintf(stderr, "i2c off 0x%02x failed, status 0x%08x\n", off, st); io_err = 1; return 0; }
+    return read ? fl_rd(R_I2C_RD) : 0;
+}
+static uint8_t it_rd(unsigned reg) { return (i2c_dword(1, reg & ~3u, 0) >> ((reg & 3) * 8)) & 0xff; }
+static void it_wr(unsigned reg, uint8_t v) {
+    if (verbose) printf("    IT66121[0x%02x] <- 0x%02x\n", reg, v);
+    uint32_t d = i2c_dword(1, reg & ~3u, 0);
+    int sh = (reg & 3) * 8;
+    d = (d & ~(0xffu << sh)) | ((uint32_t)v << sh);
+    i2c_dword(0, reg & ~3u, d);
+}
+static void it_upd(unsigned reg, uint8_t mask, uint8_t val) {
+    uint8_t cur = it_rd(reg);
+    it_wr(reg, (cur & ~mask) | (val & mask));
+}
+
+// ---------------- clock and timing math (same method as the Linux driver) ----------------
+#define XTAL 10000000ull
+#define VCO_MIN 62500000ull
+#define VCO_MAX 1000000000ull
+#define PREC 1000000ull
+#define MIN_PIX 25000000ull
+#define MAX_PIX 148500000ull
+#define PPM_MAX 500
+
+struct pll { unsigned pre, mul, div, fn; };
+
+static uint64_t pll_calc(uint64_t clock_mil, struct pll *p, uint32_t *calc) {
+    uint64_t best = (uint64_t)-1;
+    for (unsigned pre = 1; pre <= 2; pre++)
+        for (unsigned mul = 1; mul <= 128; mul++) {
+            uint64_t vco = XTAL / pre * mul;
+            if (vco < VCO_MIN || vco > VCO_MAX) continue;
+            unsigned bd = 0;
+            for (unsigned d = 2; d <= 128; d++) {
+                if (d == 3 || d == 5) continue;
+                uint64_t out = vco * PREC / d;
+                uint64_t err = out > clock_mil ? out - clock_mil : clock_mil - out;
+                err /= (clock_mil / PREC);
+                if (err < best) { best = err; bd = d; }
+            }
+            if (!bd) continue;
+            p->pre = pre; p->mul = mul; p->div = bd;
+            p->fn = vco < 125000000 ? 0 : vco < 250000000 ? 1 : vco < 500000000 ? 2 : 3;
+            *calc = vco / bd;
+        }
+    return best;
+}
+
+struct mode { const char *name; unsigned clock_khz, hd, hss, hse, ht, vd, vss, vse, vt; int hpos, vpos; };
+static const struct mode modes[] = {
+    {"720p", 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 1, 1},
+    {"1080p", 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},
+    {"480p", 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0, 0},
+};
+
+static int mode_calc(struct mode *m, struct pll *p) {
+    uint64_t clock_mil = (uint64_t)m->clock_khz * 1000 * PREC;
+    for (int a = 0; a <= 20; a++) {
+        int d = (a + 1) / 2;
+        if (a & 1) d = -d;
+        if ((int)m->ht + d < (int)m->hse || m->ht + d > 4095) continue;
+        uint32_t calc = 0;
+        uint64_t err = pll_calc(clock_mil * (m->ht + d) / m->ht, p, &calc);
+        if (calc < MIN_PIX || calc > MAX_PIX) continue;
+        if (err < PPM_MAX) {
+            printf("  pixel clock %u Hz, error %llu ppm, htotal %u -> %d\n", calc, (unsigned long long)err, m->ht, (int)m->ht + d);
+            m->ht += d;
+            m->clock_khz = calc / 1000;
+            uint32_t c2 = 0;
+            if (pll_calc((uint64_t)m->clock_khz * 1000 * PREC, p, &c2) >= PPM_MAX) return -1;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void set_pll(const struct pll *p) {
+    if (verbose) printf("  PLL prescaler=%u multiplier=%u divisor=%u function=%u\n", p->pre, p->mul, p->div, p->fn);
+    fl_wr(R_PLL, (p->pre << 8) | (p->fn << 13) | (p->mul << 16) | p->div);
+    fl_upd(R_ACLK, (1u << 26) | (1u << 25), 1u << 26); // force PLL up, no forced connect
+}
+
+// ---------------- private virtual display API ----------------
+@interface CGVirtualDisplayMode : NSObject
+- (instancetype)initWithWidth:(NSUInteger)w height:(NSUInteger)h refreshRate:(double)r;
+@end
+@interface CGVirtualDisplaySettings : NSObject
+@property(nonatomic) unsigned int hiDPI;
+@property(nonatomic, retain) NSArray *modes;
+@end
+@interface CGVirtualDisplayDescriptor : NSObject
+@property(nonatomic, retain) NSString *name;
+@property(nonatomic) unsigned int maxPixelsWide, maxPixelsHigh;
+@property(nonatomic) CGSize sizeInMillimeters;
+@property(nonatomic) unsigned int productID, vendorID, serialNum;
+@property(nonatomic, retain) dispatch_queue_t queue;
+@end
+@interface CGVirtualDisplay : NSObject
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)d;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)s;
+@property(readonly) unsigned int displayID;
+@end
+
+// ---------------- frame buffers and USB streaming ----------------
+#define EP_OUT 0x01
+#define SLOTS 6
+#define NBUF 10
+static unsigned W, H, frame_bytes, bpp = 2;
+static int compressed = 1;
+static uint8_t *bufs[NBUF];
+static unsigned buflen[NBUF];             // bytes to send for each buffer
+static volatile unsigned last_size = 0;
+static int users[NBUF], latest = 0;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile int running = 0, paused = 0, dev_gone = 0, cap_dead = 0;
+static volatile unsigned long frames_done = 0, stream_errors = 0, captured = 0;
+static volatile int inflight = 0;
+static int stall_events = 0;
+
+struct slot { struct libusb_transfer *frame, *zlp; int buf; };
+static struct slot slots[SLOTS];
+static pthread_t events_thread;
+
+static int acquire_latest(void) { pthread_mutex_lock(&mu); int b = latest; users[b]++; pthread_mutex_unlock(&mu); return b; }
+static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mutex_unlock(&mu); }
+
+static void note_status(enum libusb_transfer_status s) {
+    if (s == LIBUSB_TRANSFER_NO_DEVICE) dev_gone = 1;
+    if (s != LIBUSB_TRANSFER_COMPLETED && s != LIBUSB_TRANSFER_CANCELLED) stream_errors++;
+}
+static void submit_pair(struct slot *sl) {
+    sl->buf = acquire_latest();
+    libusb_fill_bulk_transfer(sl->frame, h, EP_OUT, bufs[sl->buf], buflen[sl->buf], NULL, sl, 10000);
+    sl->frame->callback = NULL;
+    int r = libusb_submit_transfer(sl->frame);
+    if (r) { if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1; stream_errors++; release_buf(sl->buf); return; }
+    r = libusb_submit_transfer(sl->zlp);
+    if (r) { if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1; stream_errors++; release_buf(sl->buf); return; }
+    __sync_fetch_and_add(&inflight, 1);
+}
+static void LIBUSB_CALL frame_cb(struct libusb_transfer *t) { note_status(t->status); }
+static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
+    struct slot *sl = t->user_data;
+    if (t->status == LIBUSB_TRANSFER_COMPLETED) {
+        frames_done++;
+        static uint64_t prev; static int trace = -1;
+        if (trace < 0) trace = getenv("FL_TRACE") != NULL;
+        if (trace) {                              // report frames that arrived late (60 Hz = 16.7 ms)
+            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (prev && now - prev > 25000000ull && frames_done > 120)
+                printf("  late frame: %.0f ms gap, size %u KB, captured so far %lu\n", (now - prev) / 1e6, buflen[sl->buf] / 1024, captured);
+            prev = now;
+        }
+    }
+    else note_status(t->status);
+    release_buf(sl->buf);
+    __sync_fetch_and_sub(&inflight, 1);
+    if (running && !paused && !dev_gone && t->status == LIBUSB_TRANSFER_COMPLETED) submit_pair(sl);
+}
+// The chip has no frame buffer: if the next frame is late, the screen flickers. Ask for the same
+// kind of real-time scheduling audio threads use, so busy animation does not delay resubmission.
+static void make_realtime(void) {
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    double ms = 1e6 * tb.denom / tb.numer;
+    thread_time_constraint_policy_data_t p = { .period = (uint32_t)(8 * ms), .computation = (uint32_t)(0.5 * ms),
+                                               .constraint = (uint32_t)(2 * ms), .preemptible = 1 };
+    kern_return_t r = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                                        (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (r != KERN_SUCCESS) printf("could not get real-time scheduling (%d)\n", r);
+}
+static void *events(void *arg) {
+    (void)arg;
+    make_realtime();
+    while (running || inflight > 0) libusb_handle_events_timeout(ctx, &(struct timeval){0, 100000});
+    return NULL;
+}
+static void restart_stream(void) {
+    paused = 1;
+    for (int i = 0; i < SLOTS; i++) { libusb_cancel_transfer(slots[i].frame); libusb_cancel_transfer(slots[i].zlp); }
+    for (int i = 0; i < 50 && inflight > 0; i++) usleep(20000);
+    libusb_clear_halt(h, EP_OUT);
+    paused = 0;
+    for (int i = 0; i < SLOTS; i++) submit_pair(&slots[i]);
+}
+
+// ---------------- BGRA (macOS) -> wire format: drop alpha, then swap the two dwords of every 8-byte word
+static int dither = 1;
+static const uint8_t bm[4][4] = {{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
+static uint8_t bay5[4][8], bay6[4][8];
+static void init_dither(void) {
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) { bay5[y][x] = bm[y][x & 3] / 2; bay6[y][x] = bm[y][x & 3] / 4; }
+}
+static void convert(const uint8_t *src, size_t stride, uint8_t *dst) {
+    for (unsigned y = 0; y < H; y++) {
+        const uint8_t *s = src + y * stride;
+        uint8_t *d = dst + (size_t)y * W * bpp;
+        unsigned x = 0;
+        if (bpp == 2) {
+            uint16_t *o = (uint16_t *)d;
+            for (; x + 8 <= W; x += 8) {
+                uint8x8x4_t p = vld4_u8(s + x * 4);          // B G R A
+                if (dither) {                                  // 4x4 ordered dither before truncation
+                    uint8x8_t n5 = vld1_u8(bay5[y & 3]), n6 = vld1_u8(bay6[y & 3]);
+                    p.val[0] = vqadd_u8(p.val[0], n5); p.val[1] = vqadd_u8(p.val[1], n6); p.val[2] = vqadd_u8(p.val[2], n5);
+                }
+                uint16x8_t r = vshll_n_u8(p.val[2], 8), g = vshll_n_u8(p.val[1], 8), b = vshll_n_u8(p.val[0], 8);
+                uint16x8_t v = vsriq_n_u16(r, g, 5);
+                v = vsriq_n_u16(v, b, 11);
+                vst1q_u16(o + x, v);
+            }
+            for (; x < W; x++) o[x] = ((s[x*4+2] & 0xf8) << 8) | ((s[x*4+1] & 0xfc) << 3) | (s[x*4] >> 3);
+            continue;
+        }
+        for (; x + 16 <= W; x += 16) {
+            uint8x16x4_t p = vld4q_u8(s + x * 4);
+            uint8x16x3_t o = {{p.val[0], p.val[1], p.val[2]}};
+            vst3q_u8(d + x * 3, o);
+        }
+        for (; x < W; x++) { d[x * 3] = s[x * 4]; d[x * 3 + 1] = s[x * 4 + 1]; d[x * 3 + 2] = s[x * 4 + 2]; }
+    }
+    uint64_t *q = (uint64_t *)dst;
+    size_t n = frame_bytes / 8;
+    for (size_t i = 0; i < n; i++) q[i] = (q[i] >> 32) | (q[i] << 32);
+}
+
+// ---------------- compressed format: the chip's 16-bit run-length mode (RGB555) ----------------
+// The stream is little-endian 16-bit units:
+//   bit 15 set   = one literal pixel (low 15 bits)
+//   bit 15 clear = repeat the previous pixel this many more times (max 0x7fff)
+// then, like the raw formats, the two dwords of every 8-byte word are swapped.
+// A run never costs more than the pixels it replaces, so a frame is never larger than raw 16-bit.
+// When frames get large, low colour bits are ignored in run matching (slightly lossy).
+static const uint16_t match_mask[4] = {0x7fff, 0x7bde, 0x739c, 0x6318};
+static int level = 0;
+// Dither by row, not by pixel: every pixel on a line gets the same nudge before truncating to
+// 5 bits, so band edges are staggered between lines while horizontal runs stay intact.
+static int row_dither = 1;
+static const uint8_t row_nudge[4] = {0, 4, 2, 6};
+#define SIZE_HIGH 2000000u
+#define SIZE_LOW   900000u
+
+static inline unsigned put_run(uint16_t *o, unsigned n, uint16_t px, unsigned len) {
+    while (len) {
+        o[n++] = px | 0x8000; len--;
+        if (len) { unsigned c = len > 0x7fff ? 0x7fff : len; o[n++] = (uint16_t)c; len -= c; }
+    }
+    return n;
+}
+static unsigned finish_stream(uint16_t *o, unsigned n) {
+    while (n % 4) o[n++] = 0x8080;                     // pad to 8 bytes
+    uint64_t *q = (uint64_t *)o;
+    for (unsigned i = 0; i < n / 4; i++) q[i] = (q[i] >> 32) | (q[i] << 32);
+    return n * 2;
+}
+static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
+    static uint16_t line[1920 + 8];
+    uint16_t *o = (uint16_t *)dst;
+    unsigned n = 0, run = 0;
+    uint16_t first = 0, mask = match_mask[level];
+    uint64_t mask4 = mask * 0x0001000100010001ull;
+    for (unsigned y = 0; y < H; y++) {
+        const uint8_t *s = src + y * stride;
+        unsigned x = 0;
+        uint8_t nudge = row_dither ? row_nudge[y & 3] : 0;
+        uint8x8_t nv = vdup_n_u8(nudge);
+        for (; x + 8 <= W; x += 8) {                    // BGRA -> 0RRRRRGGGGGBBBBB
+            uint8x8x4_t p = vld4_u8(s + x * 4);
+            p.val[0] = vqadd_u8(p.val[0], nv); p.val[1] = vqadd_u8(p.val[1], nv); p.val[2] = vqadd_u8(p.val[2], nv);
+            uint16x8_t v = vshrq_n_u16(vshll_n_u8(p.val[2], 8), 1);
+            v = vsriq_n_u16(v, vshll_n_u8(p.val[1], 8), 6);
+            v = vsriq_n_u16(v, vshll_n_u8(p.val[0], 8), 11);
+            vst1q_u16(line + x, v);
+        }
+        for (; x < W; x++) line[x] = ((s[x*4+2] >> 3) << 10) | ((s[x*4+1] >> 3) << 5) | (s[x*4] >> 3);
+        x = 0;
+        while (x < W) {
+            if (run) {
+                uint64_t first4 = first * 0x0001000100010001ull;
+                while (x + 4 <= W) {                    // fast path through long runs
+                    uint64_t four; memcpy(&four, line + x, 8);
+                    if ((four ^ first4) & mask4) break;
+                    run += 4; x += 4;
+                }
+                if (x >= W) break;
+                if (!((line[x] ^ first) & mask)) { run++; x++; continue; }
+                n = put_run(o, n, first, run);
+            }
+            first = line[x++]; run = 1;
+        }
+    }
+    if (run) n = put_run(o, n, first, run);
+    unsigned size = finish_stream(o, n);
+    if (size > SIZE_HIGH && level < 3) level++;
+    else if (size < SIZE_LOW && level > 0) level--;
+    return size;
+}
+
+@interface Cap : NSObject <SCStreamOutput, SCStreamDelegate>
+@end
+@implementation Cap
+- (void)stream:(SCStream *)st didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)t {
+    if (t != SCStreamOutputTypeScreen || !running) return;
+    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
+    if (atts && CFArrayGetCount(atts)) {
+        NSNumber *stn = ((__bridge NSDictionary *)CFArrayGetValueAtIndex(atts, 0))[SCStreamFrameInfoStatus];
+        if (stn && stn.longValue != SCFrameStatusComplete) return;
+    }
+    CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
+    if (!pb) return;
+    captured++;
+    if (CVPixelBufferGetWidth(pb) != W || CVPixelBufferGetHeight(pb) != H) return;
+    int idx = -1;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < NBUF; i++) if (i != latest && users[i] == 0) { idx = i; break; }
+    pthread_mutex_unlock(&mu);
+    if (idx < 0) return;
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    if (compressed) buflen[idx] = encode(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
+    else { convert(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]); buflen[idx] = frame_bytes; }
+    last_size = buflen[idx];
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
+}
+- (void)stream:(SCStream *)st didStopWithError:(NSError *)e {
+    printf("capture stopped: %s\n", e.localizedDescription.UTF8String); fflush(stdout);
+    cap_dead = 1;
+}
+@end
+
+// ---------------- session state ----------------
+static CGVirtualDisplay *vdisplay;
+static SCStream *stream;
+static Cap *cap;
+static int st_ctx, st_h, st_claimed, st_thread, st_slots, st_stream;
+
+static void on_main(void (^blk)(void)) {
+    if ([NSThread isMainThread]) blk(); else dispatch_sync(dispatch_get_main_queue(), blk);
+}
+static int wait_sem(dispatch_semaphore_t s, double secs) {
+    return dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)));
+}
+
+void fl_set_verbose(int v) { verbose = v; }
+
+int fl_present(void) {
+    static libusb_context *scan;
+    if (!scan && libusb_init(&scan)) return 0;
+    libusb_device **list;
+    ssize_t n = libusb_get_device_list(scan, &list);
+    int found = 0;
+    for (ssize_t i = 0; i < n; i++) {
+        struct libusb_device_descriptor d;
+        if (!libusb_get_device_descriptor(list[i], &d) && d.idVendor == 0x1d5c && d.idProduct == 0x2000) found = 1;
+    }
+    if (n >= 0) libusb_free_device_list(list, 1);
+    return found;
+}
+
+void fl_stop(void) {
+    if (st_stream) {
+        dispatch_semaphore_t s = dispatch_semaphore_create(0);
+        [stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(s); }];
+        wait_sem(s, 3);
+        stream = nil; cap = nil; st_stream = 0;
+    }
+    running = 0;
+    if (st_slots) {
+        paused = 1;
+        for (int i = 0; i < SLOTS; i++) { libusb_cancel_transfer(slots[i].frame); libusb_cancel_transfer(slots[i].zlp); }
+        for (int i = 0; i < 100 && inflight > 0; i++) usleep(10000);
+    }
+    if (st_thread) { pthread_join(events_thread, NULL); st_thread = 0; }
+    if (st_slots) {
+        if (inflight <= 0) for (int i = 0; i < SLOTS; i++) { libusb_free_transfer(slots[i].frame); libusb_free_transfer(slots[i].zlp); }
+        st_slots = 0;
+    }
+    if (st_h && !dev_gone) { io_err = 0; fl_upd(R_RST, 1u << 15, 1u << 15); }   // blank the output
+    if (st_claimed) { libusb_release_interface(h, 0); st_claimed = 0; }
+    if (st_h) { libusb_close(h); h = NULL; st_h = 0; }
+    if (st_ctx) { libusb_exit(ctx); ctx = NULL; st_ctx = 0; }
+    for (int i = 0; i < NBUF; i++) { free(bufs[i]); bufs[i] = NULL; }
+    if (vdisplay) on_main(^{ vdisplay = nil; });
+    paused = 0;
+}
+
+#define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); fl_stop(); return -1; } while (0)
+
+unsigned fl_frame_size(void) { return last_size; }
+
+int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
+    struct mode m = {0};
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
+        if (!strcmp(modes[i].name, want)) m = modes[i];
+    if (!m.name) { snprintf(err, errlen, "unknown mode %s", want); return -1; }
+
+    io_err = 0; dev_gone = 0; cap_dead = 0; running = 0; paused = 0; inflight = 0;
+    frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0;
+    memset(users, 0, sizeof users);
+    compressed = format == FL_COMPRESSED;
+    bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER; init_dither();
+    level = 0;
+    row_dither = getenv("FL_DITHER") != NULL;      // off by default: it doubled stalls in testing
+    W = m.hd; H = m.vd; frame_bytes = ((W * H * bpp) + 7) & ~7u;
+
+    struct pll nominal, modepll; uint32_t c0 = 0;
+    if (pll_calc(MIN_PIX * PREC, &nominal, &c0) >= PPM_MAX) FAIL("clock calculation failed");
+    if (mode_calc(&m, &modepll)) FAIL("cannot reach the %s pixel clock", want);
+    for (int i = 0; i < NBUF; i++) {                      // start with black frames
+        bufs[i] = calloc(1, (size_t)W * H * 3 + 16);
+        buflen[i] = compressed ? finish_stream((uint16_t *)bufs[i], put_run((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
+    }
+    last_size = buflen[0];
+
+    if (libusb_init(&ctx)) FAIL("libusb init failed");
+    st_ctx = 1;
+    h = libusb_open_device_with_vid_pid(ctx, 0x1d5c, 0x2000);
+    if (!h) FAIL("adapter not found (plugged in?)");
+    st_h = 1;
+    if (libusb_claim_interface(h, 0) || libusb_set_interface_alt_setting(h, 0, 1)) FAIL("cannot claim the adapter (another copy running?)");
+    st_claimed = 1;
+
+    fl_upd(R_RST, 1u << 15, 1u << 15); usleep(10000);
+    set_pll(&nominal);
+    fl_upd(R_I2C_SC, SC_DETECT_BITS, 0);
+    fl_upd(R_I2C_SC, SC_DETECT_BITS, 1u << 30);
+    usleep(750000);
+    fl_upd(R_I2C_SC, SC_DETECT_BITS, SC_DETECT_BITS);
+    fl_upd(R_CTRL3, 1u << 10, 0);
+    fl_upd(R_USB_LPM, (1u << 19) | (1u << 20), (1u << 19) | (1u << 20));
+    fl_upd(R_USB_CTRL, 1u << 17, 0);
+    uint32_t id = i2c_dword(1, 0, 0);
+    if (io_err) FAIL("USB register access failed");
+    if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
+    set_pll(&modepll);
+    fl_wr(R_HS1, (m.hd << 16) | m.ht);
+    fl_wr(R_HS2, ((m.hse - m.hss) << 16) | (m.ht - m.hss + 1));
+    fl_wr(R_VS1, (m.vd << 16) | m.vt);
+    unsigned vstart = m.vt - m.vss + 1;
+    fl_wr(R_VS2, ((m.vse - m.vss) << 16) | vstart | ((vstart < 1023 ? vstart : 1023) << 20));
+    fl_upd(R_PXCLK, (1u << 2) | (1u << 3), (m.hpos << 2) | (m.vpos << 3));
+    fl_upd(R_PXCLK, (1u << 13) | (1u << 1) | (1u << 6) | (1u << 25) | (1u << 31) | (1u << 24) | (1u << 26) | (1u << 27) | (1u << 0), 0);
+    fl_upd(R_PXCLK, 1u << 0, 1u << 0);
+    fl_upd(R_PXCLK, 1u << 6, 0);
+    if (compressed) {
+        fl_upd(R_PXCLK, 1u << 31, 1u << 31);            // RGB555 wire format
+        fl_upd(R_PXCLK, 1u << 24, 1u << 24);            // hardware decompression
+    } else if (bpp == 2) fl_upd(R_PXCLK, 1u << 6, 1u << 6);   // RGB565 wire format
+    fl_upd(R_PXCLK, 1u << 7, 1u << 7);
+    fl_upd(R_ACLK, (1u << 29) | (1u << 27) | (1u << 28) | (1u << 24), (1u << 28) | (1u << 24));
+    fl_upd(0x801C, 0x3FFF0000, 0);
+    fl_upd(R_USB_LPM, 1u << 13, 1u << 13);
+    if (io_err) FAIL("USB register access failed");
+
+    libusb_clear_halt(h, EP_OUT);
+    for (int i = 0; i < SLOTS; i++) {
+        slots[i].frame = libusb_alloc_transfer(0);
+        slots[i].zlp = libusb_alloc_transfer(0);
+        libusb_fill_bulk_transfer(slots[i].zlp, h, EP_OUT, (unsigned char *)"", 0, zlp_cb, &slots[i], 10000);
+        slots[i].frame->callback = frame_cb;
+    }
+    st_slots = 1;
+    running = 1;
+    if (pthread_create(&events_thread, NULL, events, NULL)) FAIL("cannot start the USB thread");
+    st_thread = 1;
+    for (int i = 0; i < SLOTS; i++) {
+        slots[i].buf = acquire_latest();
+        libusb_fill_bulk_transfer(slots[i].frame, h, EP_OUT, bufs[slots[i].buf], buflen[slots[i].buf], frame_cb, &slots[i], 10000);
+        if (libusb_submit_transfer(slots[i].frame) || libusb_submit_transfer(slots[i].zlp)) { stream_errors++; release_buf(slots[i].buf); }
+        else __sync_fetch_and_add(&inflight, 1);
+    }
+    usleep(300000);
+
+    int high = m.clock_khz > 80000;
+    it_wr(0xCD, 0x00); it_wr(0xC0, 0x00);
+    it_upd(0x0F, 1u << 4, 1u << 4);
+    it_wr(0x70, 0x01); it_wr(0x72, 0x00); it_wr(0x61, 0x10);
+    it_upd(0x62, 0x80 | 0x10, high ? 0x80 : 0x10);
+    it_upd(0x64, 0x80 | 0x08, high ? 0x80 : 0x08);
+    it_upd(0x64, 0x01, high ? 0 : 0x01);
+    it_upd(0x68, 0x10, high ? 0 : 0x10);
+    it_upd(0x04, 0x20 | 0x08, 0);
+    it_wr(0x61, 0x00);
+    it_upd(0x0F, 1u << 4, 0);
+    it_upd(0xC1, 0x01, 0);
+    it_wr(0xC6, 0x03);
+    if (io_err) FAIL("USB register access failed (bridge setup)");
+    printf("adapter up: %ux%u (%s)\n", W, H, compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
+
+    // virtual display + capture
+    __block CGVirtualDisplay *vd = nil;
+    __block BOOL vok = NO;
+    unsigned vw = W, vh = H;
+    on_main(^{
+        CGVirtualDisplayDescriptor *d = [[CGVirtualDisplayDescriptor alloc] init];
+        d.name = @"USB display (FL2000)"; d.maxPixelsWide = vw; d.maxPixelsHigh = vh;
+        d.sizeInMillimeters = CGSizeMake(509, 286); d.vendorID = 0x1d5c; d.productID = 0x2000; d.serialNum = 1;
+        d.queue = dispatch_get_main_queue();
+        vd = [[CGVirtualDisplay alloc] initWithDescriptor:d];
+        CGVirtualDisplaySettings *vs = [[CGVirtualDisplaySettings alloc] init];
+        vs.hiDPI = 0;
+        vs.modes = @[ [[CGVirtualDisplayMode alloc] initWithWidth:vw height:vh refreshRate:60] ];
+        vok = vd && [vd applySettings:vs];
+        vdisplay = vd;
+    });
+    if (!vok) FAIL("could not create the virtual display (the private API may have changed)");
+    usleep(2000000);
+
+    // macOS remembers the last resolution used on "this monitor" and offers scaled modes, so a
+    // 1080p session could silently come up at 720p and be stretched. Force the matching mode.
+    on_main(^{
+        NSDictionary *opt = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+        NSArray *all = CFBridgingRelease(CGDisplayCopyAllDisplayModes(vd.displayID, (__bridge CFDictionaryRef)opt));
+        for (NSObject *o in all) {
+            CGDisplayModeRef dm = (__bridge CGDisplayModeRef)o;
+            if (CGDisplayModeGetWidth(dm) == vw && CGDisplayModeGetHeight(dm) == vh &&
+                CGDisplayModeGetPixelWidth(dm) == vw && CGDisplayModeGetPixelHeight(dm) == vh) {
+                CGError ce = CGDisplaySetDisplayMode(vd.displayID, dm, NULL);
+                if (ce) printf("could not set %ux%u on the virtual display (error %d)\n", vw, vh, ce);
+                break;
+            }
+        }
+    });
+    usleep(500000);
+
+    __block SCDisplay *target = nil; __block NSError *serr = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    unsigned vid = vd.displayID;
+    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *e) {
+        serr = e;
+        for (SCDisplay *dd in c.displays) if (dd.displayID == vid) target = dd;
+        dispatch_semaphore_signal(sem);
+    }];
+    if (wait_sem(sem, 10)) FAIL("timed out asking macOS for the displays (Screen Recording permission?)");
+    if (serr || !target) FAIL("cannot capture the virtual display: %s. Allow Screen Recording in System Settings > Privacy & Security",
+                              serr ? serr.localizedDescription.UTF8String : "not offered");
+    SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+    cfg.width = W; cfg.height = H; cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = 5; cfg.showsCursor = YES;
+    cap = [[Cap alloc] init];
+    stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
+    NSError *e2 = nil;
+    // Must be a SERIAL queue: on a concurrent one, two frames arriving together during animation
+    // could be written into the same buffer while it is being sent.
+    static dispatch_queue_t capq;
+    if (!capq) capq = dispatch_queue_create("fl2000.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    [stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:capq error:&e2];
+    if (e2) FAIL("capture setup failed: %s", e2.localizedDescription.UTF8String);
+    __block NSError *se = nil; dispatch_semaphore_t s2 = dispatch_semaphore_create(0);
+    [stream startCaptureWithCompletionHandler:^(NSError *e) { se = e; dispatch_semaphore_signal(s2); }];
+    if (wait_sem(s2, 10)) FAIL("capture did not start");
+    if (se) FAIL("capture start failed: %s", se.localizedDescription.UTF8String);
+    st_stream = 1;
+    printf("virtual display %u is live\n", vid); fflush(stdout);
+    return 0;
+}
+
+// ---------------- watchdog ----------------
+static unsigned long tk_last = 0;
+static int tk_stalled = 0, tk_attempts = 0;
+
+int fl_tick(void) {
+    if (!running) return 0;
+    if (dev_gone) return -1;
+    if (cap_dead) return -2;
+    if (frames_done != tk_last) {
+        if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
+        tk_last = frames_done; tk_stalled = 0; tk_attempts = 0;
+        return 0;
+    }
+    tk_stalled++;
+    if (tk_stalled >= 2 && (tk_stalled - 2) % 4 == 0 && tk_attempts < 8) {
+        if (!tk_attempts) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); }
+        tk_attempts++;
+        io_err = 0;
+        fl_upd(R_PXCLK, 1u << 12, 1u << 12);     // clear the line-buffer flags
+        if (io_err) return -1;
+        restart_stream();
+        fflush(stdout);
+    }
+    if (tk_stalled > 80) return -2;               // 20 s without a frame: ask for a full restart
+    return 0;
+}
+
+void fl_stats(unsigned long *sent, unsigned long *cap_frames, unsigned long *usb_errors, int *stalls) {
+    if (sent) *sent = frames_done;
+    if (cap_frames) *cap_frames = captured;
+    if (usb_errors) *usb_errors = stream_errors;
+    if (stalls) *stalls = stall_events;
+}

@@ -1,0 +1,48 @@
+// usbdisplay: command-line front end for the FL2000 engine.
+// Usage: usbdisplay [seconds] [480p|720p|1080p]      (defaults: 3600, 1080p)
+// Default is the compressed format.
+// Env:   FL_RGB565=1  raw 16-bit, dithered
+//        FL_RGB888=1  raw 24-bit (flickers at 1080p; fine at 720p)
+//        FL_VERBOSE=1   print every register write
+#import <Foundation/Foundation.h>
+#include <signal.h>
+#include "engine.h"
+
+static volatile int quit = 0;
+static void on_sigint(int s) { (void)s; quit = 1; }
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        int secs = argc > 1 ? atoi(argv[1]) : 3600;
+        const char *mode = argc > 2 ? argv[2] : "1080p";
+        fl_set_verbose(getenv("FL_VERBOSE") != NULL);
+        signal(SIGINT, on_sigint);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            char err[256] = "";
+            enum fl_format fmt = getenv("FL_RGB888") ? FL_RGB888 : getenv("FL_RGB565") ? FL_RGB565_DITHER : FL_COMPRESSED;
+            if (fl_start(mode, fmt, err, sizeof err)) {
+                fprintf(stderr, "failed: %s\n", err);
+                exit(2);
+            }
+            printf("Running %d s; Ctrl-C to stop.\n", secs); fflush(stdout);
+            unsigned long lastsent = 0;
+            for (int tick = 0; tick < secs * 4 && !quit; tick++) {
+                usleep(250000);
+                int r = fl_tick();
+                if (r) { fprintf(stderr, "stopping: %s\n", r == -1 ? "adapter gone or USB failure" : "stream stuck or capture stopped"); break; }
+                if (tick % 20 == 19) {
+                    unsigned long sent, cap, errs; int stalls;
+                    fl_stats(&sent, &cap, &errs, &stalls);
+                    printf("  t=%3ds  sent %lu/s  frame %u KB  | USB errors %lu, stalls %d\n", (tick + 1) / 4, (sent - lastsent) / 5, fl_frame_size() / 1024, errs, stalls);
+                    fflush(stdout);
+                    lastsent = sent;
+                }
+            }
+            puts("stopping...");
+            fl_stop();
+            exit(0);
+        });
+        CFRunLoopRun();
+    }
+    return 0;
+}

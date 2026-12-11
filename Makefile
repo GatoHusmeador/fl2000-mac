@@ -1,21 +1,37 @@
 # Needs: Xcode command line tools, libusb (brew install libusb)
 BREW ?= /opt/homebrew
-CFLAGS = -fobjc-arc -O2 -Wall -I$(BREW)/include/libusb-1.0
-FRAMEWORKS = -framework Foundation -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo
+INC = -I$(BREW)/include/libusb-1.0
+LIBS = -L$(BREW)/lib -lusb-1.0
+FW = -framework Foundation -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo
+APP = FL2000Display.app
 
-all: usbdisplay tools/probe tools/i2c_id tools/nightshade_status
+all: usbdisplay $(APP) tools/probe tools/i2c_id tools/nightshade_status
 
-usbdisplay: usbdisplay.m
-	clang $(CFLAGS) usbdisplay.m -L$(BREW)/lib -lusb-1.0 $(FRAMEWORKS) -o $@
+engine.o: engine.m engine.h
+	clang -c -fobjc-arc -O2 -Wall $(INC) engine.m -o $@
+
+usbdisplay: cli.m engine.o
+	clang -fobjc-arc -O2 -Wall $(INC) cli.m engine.o $(LIBS) $(FW) -o $@
+
+# Menu-bar app: libusb is copied into the bundle so it runs without Homebrew.
+$(APP): app/main.m app/Info.plist engine.o engine.h
+	rm -rf $(APP) && mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks
+	clang -fobjc-arc -O2 -Wall $(INC) app/main.m engine.o $(LIBS) $(FW) -framework AppKit -framework ServiceManagement -o $(APP)/Contents/MacOS/FL2000Display
+	cp app/Info.plist $(APP)/Contents/Info.plist
+	cp $$(readlink -f $(BREW)/lib/libusb-1.0.dylib) $(APP)/Contents/Frameworks/libusb-1.0.0.dylib
+	install_name_tool -id @rpath/libusb-1.0.0.dylib $(APP)/Contents/Frameworks/libusb-1.0.0.dylib
+	install_name_tool -change $$(otool -L $(APP)/Contents/MacOS/FL2000Display | awk '/libusb/{print $$1}') @rpath/libusb-1.0.0.dylib $(APP)/Contents/MacOS/FL2000Display
+	install_name_tool -add_rpath @executable_path/../Frameworks $(APP)/Contents/MacOS/FL2000Display
+	codesign --force --deep --sign - --identifier com.gatohusmeador.fl2000display $(APP)
 
 tools/probe: tools/probe.c
-	clang -O2 -Wall -I$(BREW)/include/libusb-1.0 $< -L$(BREW)/lib -lusb-1.0 -o $@
+	clang -O2 -Wall $(INC) $< $(LIBS) -o $@
 
 tools/i2c_id: tools/i2c_id.c
-	clang -O2 -Wall -I$(BREW)/include/libusb-1.0 $< -L$(BREW)/lib -lusb-1.0 -o $@
+	clang -O2 -Wall $(INC) $< $(LIBS) -o $@
 
 tools/nightshade_status: tools/nightshade_status.m
 	clang -fobjc-arc -O2 $< -framework Foundation -o $@
 
 clean:
-	rm -f usbdisplay tools/probe tools/i2c_id tools/nightshade_status
+	rm -rf usbdisplay engine.o $(APP) tools/probe tools/i2c_id tools/nightshade_status

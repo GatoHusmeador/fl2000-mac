@@ -1,0 +1,33 @@
+// FL2000 engine: adapter bring-up, virtual display, capture and USB streaming.
+// All calls must be made from one serial context (the CLI and the app each use a single
+// serial queue), except fl_present(), which is safe to call at any time.
+#ifndef ENGINE_H
+#define ENGINE_H
+#include <stddef.h>
+
+// Is a 1d5c:2000 adapter on the USB bus right now? Does not open or claim it.
+int fl_present(void);
+
+// Wire formats. Compressed uses the chip's run-length decoder (15-bit colour) and needs far
+// less USB bandwidth than the raw formats.
+enum fl_format { FL_COMPRESSED = 0, FL_RGB565_DITHER, FL_RGB565, FL_RGB888 };
+
+// Bring the adapter up in the given mode ("480p", "720p", "1080p"), create the virtual
+// display and start streaming. Blocks for about 3 seconds.
+// Returns 0 on success; otherwise -1 with a message in err, and everything is cleaned up.
+int fl_start(const char *mode, enum fl_format format, char *err, size_t errlen);
+
+// Size in bytes of the most recently prepared frame.
+unsigned fl_frame_size(void);
+
+// Stop streaming, remove the virtual display and release the adapter. Safe to call any time.
+void fl_stop(void);
+
+// Call every ~250 ms while running. Restarts a stalled stream itself.
+// Returns 0 = healthy, -1 = adapter gone or USB failure, -2 = stuck/capture died (restart needed).
+int fl_tick(void);
+
+void fl_stats(unsigned long *sent, unsigned long *captured, unsigned long *usb_errors, int *stalls);
+void fl_set_verbose(int v);
+
+#endif
