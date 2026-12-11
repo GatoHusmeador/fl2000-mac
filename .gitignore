@@ -1,0 +1,5 @@
+usbdisplay
+tools/probe
+tools/i2c_id
+tools/nightshade_status
+*.log
