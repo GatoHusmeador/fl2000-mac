@@ -8,8 +8,26 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Status: beta.** Proven on one adapter and one Mac, but now stable in day-to-day use (24-bit, no flicker on a
-> good USB path). Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
+> **Status: beta (0.4.0).** Proven on one adapter and one Mac and used daily, but **an occasional flicker remains**
+> (roughly one brief late frame a minute while the screen is busy; see [Still being worked on](#still-being-worked-on)).
+> Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
+
+## Still being worked on
+
+This is the honest list of what is not finished, so you know what to expect:
+
+- **Occasional flicker.** Late frames are logged and classified. About 60 to 90 an hour while the screen is in use, and
+  almost all of them are "bus-side": the USB queue was full, meaning the link, hub or chip was slow to take data, not our
+  threads. Windows on the same hardware was *mostly* stable, not perfect. We are measuring where the delay comes from.
+- **Chip event reports (new, unproven).** The chip reports events on a 1-byte interrupt endpoint (0x83, interface 2);
+  the Windows driver treats one as a "frame error". The app now listens and logs each one next to the late-frame lines.
+  What the byte values mean is not known yet.
+- **Compressed 24-bit (experimental, hidden).** It saves two thirds of the bandwidth but in a trial produced
+  intermittent stalls (the chip stopped taking data, about one every minute or two) that raw 24-bit never showed, and
+  it uses 3 to 4 times the CPU. Not the default. We do not yet know if compression helps flicker once the stalls are fixed.
+- **GPU encoding for the compressed formats** (the raw formats are already converted on the GPU; see below).
+- **Sleep/wake:** after a long sleep the extra display once did not come back on its own.
+- **Not done yet:** more EDID modes, DDC/CI input switching, other FL2000 variants.
 
 ## Build and install
 
@@ -39,8 +57,9 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 Arrange the display in System Settings > Displays like any other monitor.
 
 Hidden overrides for troubleshooting (`defaults write com.gatohusmeador.fl2000display ...`): `format` (0 compressed,
-1 16-bit dithered, 2 16-bit, 3 24-bit raw, 4 compressed 24-bit experimental, 5 auto) and `deepbuf` (false = shorter queue,
-about 30 ms less delay but more flicker risk).
+1 16-bit dithered, 2 16-bit, 3 24-bit raw, 4 compressed 24-bit experimental, 5 auto), `deepbuf` (true = always the
+deep queue, false = always the short queue with about 30 ms less delay but more flicker risk; unset = adaptive),
+`gpu` (false = convert on the CPU instead of the GPU) and `chunks` (split each frame into N USB transfers, experimental).
 
 ## Command line
 
@@ -49,10 +68,12 @@ about 30 ms less delay but more flicker risk).
 ./usbdisplay 300 720p             # 5 minutes at 720p
 FL_RGB565=1 ./usbdisplay          # raw 16-bit, dithered
 FL_RGB888=1 ./usbdisplay          # raw 24-bit
+FL_RGB888=1 FL_GPU=1 ./usbdisplay # raw 24-bit converted on the GPU (the app does this by default)
 ```
 
 Quit the app first; only one program can hold the adapter. Debug variables: `FL_TRACE` (report late frames),
-`FL_VERBOSE` (print every register write), `FL_DITHER` (experimental row dithering in compressed mode).
+`FL_VERBOSE` (print every register write), `FL_DITHER` (experimental row dithering in compressed mode), `FL_GPU_CHECK`
+(compare the first 30 GPU frames with the CPU conversion byte for byte), `FL_CHUNKS`, `FL_ADAPT`, `FL_DEEP`, `FL_TOL`.
 
 `tools/` has small helpers: `probe` (dump USB descriptors), `i2c_id` (read the HDMI bridge ID),
 `nightshade_status` (read Night Shift state through the private CoreBrightness API), `virtual_display_test`.
@@ -62,9 +83,15 @@ Quit the app first; only one program can hold the adapter. Debug variables: `FL_
 1. Brings up the FL2000 (PLL, timing, scan-out) and its IT66121 HDMI bridge over the FL2000's I2C passthrough, using libusb.
 2. Reads the monitor's EDID through the adapter and creates a virtual display with the private `CGVirtualDisplay` API,
    carrying the monitor's identity, and forces it to the chosen resolution.
-3. Captures it with ScreenCaptureKit, converts the frames (NEON) and streams them over the adapter's bulk endpoint.
-4. Keeps six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a visible flicker.
+3. Captures it with ScreenCaptureKit, converts the frames and streams them over the adapter's bulk endpoint. The raw
+   formats (24-bit, 16-bit dithered) are packed, dithered, tinted and byte-swapped by a **Metal compute shader** reading
+   the captured surface without a copy (output is byte-identical to the CPU path, about half the CPU use). The compressed
+   formats use NEON on the CPU.
+4. Keeps four to six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a
+   visible flicker. The queue is **adaptive**: it deepens at once after a late frame and relaxes after 90 quiet seconds.
+   Every late frame is logged with whether the queue was full (bus-side) or had run dry (our side).
 5. Watches for stalls (the stream occasionally stops with no USB error) and restarts it in about half a second.
+6. Listens on the chip's interrupt endpoint and logs what it reports.
 
 ### What the Windows driver does
 
@@ -73,15 +100,16 @@ A USB capture of the vendor's Windows driver on a direct USB 3 port showed: plai
 (configuration, pixel clock and timing registers, bridge setup, EDID read over the chip's DDC command). Its registry
 settings suggest compression and 16-bit output are fixed choices made by link speed, not live adaptation. The adapter's
 installer drive is hidden there only because the driver binds the whole device, so nothing drives that interface.
-The result: flicker on the Mac came from shared or chained USB hubs, not from the encoder. Moving the adapter to the
-dock's own port removed it on both machines.
+Moving the adapter to the dock's own port removed most flicker on both machines, but not all of it: it is *mostly*
+stable on Windows too, and on the Mac a few late frames an hour remain. Compressing the stream did not clearly change
+the ordinary jitter, which suggests it is not simply a shortage of bandwidth.
 
 ## Tested
 
 - Adapter: FL2000 `1d5c:2000` with IT66121 HDMI bridge, USB 3.0 SuperSpeed (5 Gb/s).
 - Mac: MacBook Pro 13" M1 (MacBookPro17,1), macOS 27.0.1.
-- A 1080p monitor over HDMI through a USB-C dock, at 24-bit raw with the deep queue: video, window dragging and the Dock
-  moving between screens without flicker. Resolution switching, Night Shift (including the slider), colour match with an
+- A 1080p monitor over HDMI through a USB-C dock, at 24-bit raw with adaptive buffering: video, window dragging and the
+  Dock moving between screens, with the occasional brief flicker described above. Resolution switching, Night Shift (including the slider), colour match with an
   identical monitor, and the hidden installer drive were checked by eye.
 
 ## Known limitations
@@ -116,7 +144,9 @@ dock's own port removed it on both machines.
 
 - **DDC/CI input switching** so the app can tell a daisy-chained monitor to show its HDMI input.
 - Offer more of the monitor's EDID modes, which needs arbitrary timing support in the engine.
-- Use the chip's interrupt endpoint to see dropped frames and monitor plug/unplug.
+- Work out what the chip's interrupt reports mean, and use them to react (for example step down to 16-bit when the
+  link keeps starving the chip).
+- Fix the compressed 24-bit stalls, then compare it with raw on the same workload.
 - Idle optimisation; other FL2000 variants and multiple adapters.
 
 ## Credits and licence
