@@ -27,6 +27,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <Metal/Metal.h>
 
 static int verbose = 0;
 static int io_err = 0;                 // set on any failed register access
@@ -541,6 +542,72 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
     return finish_stream24(dst, n);
 }
 
+// ---------------- GPU conversion for the raw formats (Metal) ----------------
+// Reads the captured IOSurface as a texture (no copy) and writes the wire format straight into the buffer USB sends from.
+static NSString *gpu_src = @
+"#include <metal_stdlib>\n using namespace metal;\n"
+"struct P { uint w, h; uint3 tint; uint mask; };\n"
+"constant uchar bm[16]={0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5};\n"
+"inline uint3 px(texture2d<float,access::read> t, uint2 p, constant P& c){ float4 f=t.read(p); uint3 v=uint3(rint(f.xyz*255.0)); /* r,g,b */\n"
+"  return (v*c.tint+128)>>8; }\n"
+// 24-bit: one thread = 8 pixels = 24 bytes = 3 qwords; write swapped dwords
+"kernel void raw24(texture2d<float,access::read> t[[texture(0)]], device uint* o[[buffer(0)]], constant P& c[[buffer(1)]], uint gid[[thread_position_in_grid]]){\n"
+"  uint p0=gid*8; if(p0>=c.w*c.h) return; uint y=p0/c.w, x=p0%c.w; uchar b[24];\n"
+"  for(uint i=0;i<8;i++){ uint3 v=px(t,uint2(x+i,y),c); b[i*3]=v.z; b[i*3+1]=v.y; b[i*3+2]=v.x; }\n"
+"  uint d[6]; for(uint k=0;k<6;k++) d[k]=b[k*4]|(b[k*4+1]<<8)|(b[k*4+2]<<16)|(uint(b[k*4+3])<<24);\n"
+"  uint base=gid*6; o[base]=d[1];o[base+1]=d[0];o[base+2]=d[3];o[base+3]=d[2];o[base+4]=d[5];o[base+5]=d[4]; }\n"
+// 565 dithered: one thread = 4 pixels = 1 qword
+"kernel void raw565(texture2d<float,access::read> t[[texture(0)]], device ushort* o[[buffer(0)]], constant P& c[[buffer(1)]], uint gid[[thread_position_in_grid]]){\n"
+"  uint p0=gid*4; if(p0>=c.w*c.h) return; uint y=p0/c.w, x=p0%c.w; ushort u[4];\n"
+"  for(uint i=0;i<4;i++){ uint3 v=px(t,uint2(x+i,y),c); uint n=bm[(y&3)*4+((x+i)&3)]; uint r=min(v.x+n/2,255u), g=min(v.y+n/4,255u), bb=min(v.z+n/2,255u);\n"
+"    u[i]=((r&0xf8)<<8)|((g&0xfc)<<3)|(bb>>3); }\n"
+"  uint base=gid*4; o[base]=u[2];o[base+1]=u[3];o[base+2]=u[0];o[base+3]=u[1]; }\n";
+static int gpu_wanted = 0, gpu_on = 0, gpu_check = 0, gpu_checked = 0, gpu_bad = 0;
+void fl_set_gpu(int on) { gpu_wanted = on; }
+static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565;
+static CVMetalTextureCacheRef gtc; static id<MTLBuffer> gbuf[NBUF];
+static uint8_t *gpu_scratch;
+static void gpu_teardown(void) {
+    for (int i = 0; i < NBUF; i++) gbuf[i] = nil;
+    if (gtc) { CFRelease(gtc); gtc = NULL; }
+    gq = nil; gp24 = gp565 = nil; gdev = nil;
+    free(gpu_scratch); gpu_scratch = NULL; gpu_on = 0;
+}
+static int gpu_setup(void) {
+    gdev = MTLCreateSystemDefaultDevice(); if (!gdev) return 0;
+    NSError *e = nil;
+    id<MTLLibrary> lib = [gdev newLibraryWithSource:gpu_src options:nil error:&e];
+    if (!lib) { printf("GPU: shader build failed: %s\n", e.localizedDescription.UTF8String); return 0; }
+    gp24 = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"raw24"] error:&e];
+    gp565 = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"raw565"] error:&e];
+    gq = [gdev newCommandQueue];
+    if (!gp24 || !gp565 || !gq || CVMetalTextureCacheCreate(NULL, NULL, gdev, NULL, &gtc)) return 0;
+    size_t len = ((size_t)W * H * 3 + 16 + 16383) & ~(size_t)16383;
+    for (int i = 0; i < NBUF; i++) {
+        gbuf[i] = [gdev newBufferWithBytesNoCopy:bufs[i] length:len options:MTLResourceStorageModeShared deallocator:nil];
+        if (!gbuf[i]) return 0;
+    }
+    if (gpu_check) gpu_scratch = malloc((size_t)W * H * 3 + 16);
+    return 1;
+}
+static int gpu_convert(CVPixelBufferRef pb, int idx) {
+    @autoreleasepool {
+        CVMetalTextureRef ct = NULL;
+        if (CVMetalTextureCacheCreateTextureFromImage(NULL, gtc, pb, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0, &ct) || !ct) return 0;
+        id<MTLTexture> tx = CVMetalTextureGetTexture(ct);
+        struct { uint32_t w, h, pad0, pad1; uint32_t t[4]; uint32_t mask, pad2[3]; } P = { W, H, 0, 0, { tint_on ? tint_r : 256u, tint_on ? tint_g : 256u, tint_on ? tint_b : 256u, 0 }, 0, {0, 0, 0} };
+        id<MTLCommandBuffer> cb = [gq commandBuffer];
+        id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+        [en setTexture:tx atIndex:0]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBytes:&P length:sizeof P atIndex:1];
+        [en setComputePipelineState:bpp == 3 ? gp24 : gp565];
+        [en dispatchThreads:MTLSizeMake((size_t)W * H / (bpp == 3 ? 8 : 4), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        int ok = cb.error == nil;
+        CFRelease(ct);
+        return ok;
+    }
+}
+
 @interface Cap : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 @implementation Cap
@@ -560,6 +627,23 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
     for (int i = 0; i < NBUF; i++) if (i != latest && users[i] == 0) { idx = i; break; }
     pthread_mutex_unlock(&mu);
     if (idx < 0) return;
+    if (gpu_on && !compressed) {
+        uint64_t g0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (gpu_convert(pb, idx)) {
+            buflen[idx] = frame_bytes; last_size = frame_bytes;
+            uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt;
+            if (gpu_check && gpu_checked < 30 && gpu_scratch) {            // debug: compare with the CPU path byte for byte
+                CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                convert(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), gpu_scratch);
+                CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                if (memcmp(gpu_scratch, bufs[idx], frame_bytes)) gpu_bad++;
+                if (++gpu_checked == 30) { printf("GPU check: %d of 30 frames differ from the CPU conversion\n", gpu_bad); fflush(stdout); }
+            }
+            pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
+            return;
+        }
+        static int warned; if (!warned++) { printf("GPU conversion failed; using the CPU\n"); fflush(stdout); }
+    }
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (comp24) buflen[idx] = encode24(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
@@ -629,6 +713,7 @@ void fl_stop(void) {
     if (st_claimed) { libusb_release_interface(h, 0); st_claimed = 0; }
     if (st_h) { libusb_close(h); h = NULL; st_h = 0; }
     if (st_ctx) { libusb_exit(ctx); ctx = NULL; st_ctx = 0; }
+    gpu_teardown();
     for (int i = 0; i < NBUF; i++) { free(bufs[i]); bufs[i] = NULL; }
     if (vdisplay) on_main(^{ vdisplay = nil; });
     paused = 0;
@@ -666,11 +751,19 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (pll_calc(MIN_PIX * PREC, &nominal, &c0) >= PPM_MAX) FAIL("clock calculation failed");
     if (mode_calc(&m, &modepll)) FAIL("cannot reach the %s pixel clock", want);
     for (int i = 0; i < NBUF; i++) {                      // start with black frames
-        bufs[i] = calloc(1, (size_t)W * H * 3 + 16);
+        { size_t bl = ((size_t)W * H * 3 + 16 + 16383) & ~(size_t)16383; if (posix_memalign((void **)&bufs[i], 16384, bl)) FAIL("out of memory"); memset(bufs[i], 0, bl); }
         buflen[i] = comp24 ? finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H))
                   : compressed ? finish_stream((uint16_t *)bufs[i], put_run_end((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
     }
     last_size = buflen[0];
+    gpu_check = getenv("FL_GPU_CHECK") != NULL;
+    gpu_on = gpu_wanted && !compressed && (bpp == 3 || (bpp == 2 && dither));
+    if (gpu_on) {
+        if (gpu_setup()) printf("GPU conversion on (%s)\n", bpp == 3 ? "24-bit" : "16-bit dithered");
+        else { gpu_teardown(); printf("GPU setup failed; using the CPU\n"); }
+        fflush(stdout);
+    }
+    gpu_checked = gpu_bad = 0;
 
     if (libusb_init(&ctx)) FAIL("libusb init failed");
     st_ctx = 1;

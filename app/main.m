@@ -210,6 +210,7 @@ static NSArray *kModes, *kColourTitles;
     char err[256] = "";
     NSInteger c = [self colour];
     fl_set_buffering([self.d objectForKey:@"deepbuf"] ? (int)[self.d boolForKey:@"deepbuf"] : 2);   // default: adaptive
+    fl_set_gpu([self.d objectForKey:@"gpu"] ? [self.d boolForKey:@"gpu"] : YES);   // raw formats are converted on the GPU unless `gpu` is set to false
     fl_set_chunks((int)[self.d integerForKey:@"chunks"]);    // hidden experiment; 0 or 1 = whole frame in one transfer
     int rc = fl_start([[self mode] UTF8String], (enum fl_format)c, err, sizeof err);
     if (rc) {

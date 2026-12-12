@@ -2,7 +2,7 @@
 BREW ?= /opt/homebrew
 INC = -I$(BREW)/include/libusb-1.0
 LIBS = -L$(BREW)/lib -lusb-1.0
-FW = -framework Foundation -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo
+FW = -framework Foundation -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Metal
 APP = FL2000Display.app
 
 all: usbdisplay $(APP) tools/probe tools/i2c_id tools/nightshade_status

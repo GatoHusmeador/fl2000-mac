@@ -5,6 +5,7 @@
 //        FL_RGB888=1  raw 24-bit (flickers at 1080p; fine at 720p)
 //        FL_VERBOSE=1   print every register write
 #import <Foundation/Foundation.h>
+#include <sys/resource.h>
 #include <signal.h>
 #include "engine.h"
 
@@ -21,6 +22,7 @@ int main(int argc, char **argv) {
             char err[256] = "";
             fl_set_buffering(getenv("FL_ADAPT") ? 2 : getenv("FL_DEEP") != NULL);
             if (getenv("FL_CHUNKS")) fl_set_chunks(atoi(getenv("FL_CHUNKS")));
+            fl_set_gpu(getenv("FL_GPU") != NULL);
             enum fl_format fmt = getenv("FL_C24") ? FL_COMPRESSED24 : getenv("FL_RGB888") ? FL_RGB888 : getenv("FL_RGB565") ? FL_RGB565_DITHER : FL_COMPRESSED;
             if (fl_start(mode, fmt, err, sizeof err)) {
                 fprintf(stderr, "failed: %s\n", err);
@@ -36,6 +38,10 @@ int main(int argc, char **argv) {
                     unsigned long sent, cap, errs; int stalls;
                     fl_stats(&sent, &cap, &errs, &stalls);
                     double eavg, emax; unsigned long ef; fl_encode_stats(&eavg, &emax, &ef);
+                    static double lastcpu; struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+                    double cpu = ru.ru_utime.tv_sec * 1e3 + ru.ru_utime.tv_usec / 1e3 + ru.ru_stime.tv_sec * 1e3 + ru.ru_stime.tv_usec / 1e3;
+                    double cpu_ms = cpu - lastcpu; lastcpu = cpu;
+                    printf("  process CPU %.0f ms in 5 s (%.1f%% of one core), %.2f ms per converted frame\n", cpu_ms, cpu_ms / 50.0, ef ? cpu_ms / ef : 0.0);
                     printf("  t=%3ds  sent %lu/s  frame %u KB  | USB errors %lu, stalls %d | convert/encode: %lu frames, avg %.2f ms, worst %.2f ms\n", (tick + 1) / 4, (sent - lastsent) / 5, fl_frame_size() / 1024, errs, stalls, ef, eavg, emax);
                     fflush(stdout);
                     lastsent = sent;
