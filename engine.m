@@ -1180,8 +1180,19 @@ static void dump_stalled(int n) {
     if (f) { fwrite(bufs[oldest->buf], 1, len, f); fclose(f); }
     printf("  stalled frame: %d in flight, oldest %u KB stuck for %.0f ms, saved to %s\n", infl, len / 1024, age / 1e6, f ? p.UTF8String : "(could not write)");
 }
+static uint64_t summary_at = 0, summary_real = 0, summary_rep = 0;
+static void periodic_summary(void) {      // one line every 5 minutes: how often the frames were late, and the display delay
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!summary_at) { summary_at = now; return; }
+    if (now - summary_at < 300000000000ull) return;
+    double lavg, lmax; unsigned long ln; fl_latency_stats(&lavg, &lmax, &ln);
+    printf("5-minute summary: %lu real stalls, %lu report-only late frames; depth %d; display delay capture->sent avg %.0f ms, worst %.0f ms (+~17 ms scan-out)\n",
+           late_bus - summary_real, late_host - summary_rep, active_slots, lavg, lmax);
+    summary_real = late_bus; summary_rep = late_host; summary_at = now; fflush(stdout);
+}
 static void adapt_buffering(void) {
     report_late();
+    periodic_summary();
     diag_poll();
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (late_events != adapt_seen) {

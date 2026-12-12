@@ -212,7 +212,7 @@ static NSArray *kModes, *kColourTitles;
     fl_set_buffering([self.d objectForKey:@"deepbuf"] ? (int)[self.d boolForKey:@"deepbuf"] : 2);   // default: adaptive
     fl_set_gpu([self.d objectForKey:@"gpu"] ? [self.d boolForKey:@"gpu"] : YES);   // raw formats are converted on the GPU unless `gpu` is set to false
     fl_set_chunks((int)[self.d integerForKey:@"chunks"]);
-    fl_set_libusb_rt([self.d boolForKey:@"libusbrt"]);           // hidden: real-time scheduling for libusb's own thread
+    fl_set_libusb_rt([self.d objectForKey:@"libusbrt"] ? [self.d boolForKey:@"libusbrt"] : YES);   // libusb's own thread runs real-time unless `libusbrt` is false
     fl_set_depth((int)[self.d integerForKey:@"depth"]);           // hidden: fixed frames in flight (2-6), 0 = adaptive
     fl_set_chipdiag([self.d boolForKey:@"chipdiag"]);             // hidden: log the chip's status registers    // hidden experiment; 0 or 1 = whole frame in one transfer
     int rc = fl_start([[self mode] UTF8String], (enum fl_format)c, err, sizeof err);
