@@ -535,6 +535,7 @@ static unsigned finish_stream(uint16_t *o, unsigned n) {
     for (unsigned i = 0; i < n / 4; i++) q[i] = (q[i] >> 32) | (q[i] << 32);
     return n * 2;
 }
+static int per_row = 0;                    // FL_ROWS=1: restart the run at every row (the vendor encoder runs on across rows)
 static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
     static uint16_t line[1920 + 8];
     uint16_t *o = (uint16_t *)dst;
@@ -556,6 +557,7 @@ static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
         }
         for (; x < W; x++) line[x] = ((s[x*4+2] >> 3) << 10) | ((s[x*4+1] >> 3) << 5) | (s[x*4] >> 3);
         x = 0;
+        if (per_row && run) { n = put_run(o, n, first, run); run = 0; }      // experiment: every row starts a fresh run
         while (x < W) {
             if (run) {
                 uint64_t first4 = first * 0x0001000100010001ull;
@@ -618,6 +620,7 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
         }
         for (; x < W; x++) line[x] = s[x*4] | (s[x*4+1] << 8) | ((s[x*4+2] & 0xfe) << 16);
         x = 0;
+        if (per_row && run) { n = put_run24(dst, n, first, run); run = 0; }  // experiment: every row starts a fresh run
         while (x < W) {
             if (run) {
                 uint64_t first2 = ((uint64_t)first << 32) | first;
@@ -841,6 +844,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     compressed = format == FL_COMPRESSED || comp24;
     nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = depth_fixed ? depth_fixed : 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     if (getenv("FL_TOL")) tol_bits = atoi(getenv("FL_TOL"));
+    per_row = getenv("FL_ROWS") != NULL && atoi(getenv("FL_ROWS")) > 0;
+    if (per_row && compressed) printf("compressed stream: every row starts a fresh run\n");
     if (depth_fixed) printf("fixed queue depth: %d frames in flight\n", depth_fixed);
     bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER; init_dither();
     level = 0;
