@@ -285,7 +285,7 @@ static volatile int inflight = 0;
 static int stall_events = 0;
 
 #define MAXCH 16
-struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; volatile uint64_t t_sub; };
+struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; volatile uint64_t t_sub; int fresh; };
 static int nch = 1;                                       // frame chunks per transfer (1 = whole frame in one transfer)
 void fl_set_chunks(int n) { nch = n < 1 ? 1 : n > MAXCH ? MAXCH : n; }
 static struct slot slots[SLOTS];
@@ -333,6 +333,20 @@ static void chip_events_stop(void) {
 struct trace_rec { uint64_t sub, done; unsigned kb; int inflight; };
 static struct trace_rec trace_ring[1024];
 static volatile unsigned long comp_seq = 0;
+// Latency: from the moment a frame was captured and converted to the moment its transfer finished (first send of each frame
+// only; a frame that is resent while the screen is still does not count). Add roughly one frame (16.7 ms) of scan-out.
+static uint64_t buf_t[NBUF]; static int buf_sent[NBUF];
+static volatile uint64_t lat_sum, lat_n, lat_max;
+void fl_latency_stats(double *avg_ms, double *max_ms, unsigned long *n) {
+    uint64_t c = lat_n, s = lat_sum, m = lat_max; lat_sum = lat_n = lat_max = 0;
+    if (avg_ms) *avg_ms = c ? s / 1e6 / c : 0; if (max_ms) *max_ms = m / 1e6; if (n) *n = c;
+}
+// What our own events thread saw: each wake-up that delivered completions, how long it waited, and how long submit_pair took.
+struct ev_rec { uint64_t enter, ret; int cbs; unsigned submit_us; };
+static struct ev_rec ev_ring[256]; static volatile unsigned ev_n;
+static volatile int ev_cbs; static volatile uint64_t ev_submit_max; static volatile unsigned long off_thread_cbs;
+static int libusb_rt = 0;
+void fl_set_libusb_rt(int on) { libusb_rt = on; }
 static int depth_fixed = 0, chipdiag = 0, starve_test = 0;
 void fl_set_depth(int n) { depth_fixed = n < 2 ? 0 : n > 6 ? 6 : n; }
 void fl_set_chipdiag(int on) { chipdiag = on; }
@@ -344,6 +358,7 @@ static void note_status(enum libusb_transfer_status s) {
 static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void submit_pair(struct slot *sl) {
     sl->buf = acquire_latest();
+    sl->fresh = !buf_sent[sl->buf]; buf_sent[sl->buf] = 1;
     sl->t_sub = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     unsigned len = buflen[sl->buf], off = 0, per = nch > 1 ? (((len / nch) + 1023) & ~1023u) : len;
     int r = 0;
@@ -369,6 +384,8 @@ static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
         unsigned long my_seq = comp_seq;
         trace_ring[my_seq % 1024] = (struct trace_rec){ sl->t_sub, now, buflen[sl->buf] / 1024, (int)inflight };
         comp_seq = my_seq + 1; sl->t_sub = 0;
+        if (pthread_equal(pthread_self(), events_thread)) ev_cbs++; else off_thread_cbs++;
+        if (sl->fresh && buf_t[sl->buf] && now > buf_t[sl->buf]) { uint64_t l = now - buf_t[sl->buf]; lat_sum += l; lat_n++; if (l > lat_max) lat_max = l; }
         if (prev && now - prev > 25000000ull && frames_done > 120 && now > settle_until) {
             late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured, now, my_seq };
             late_n++;
@@ -380,7 +397,11 @@ static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
     release_buf(sl->buf);
     __sync_fetch_and_sub(&inflight, 1);
     if (running && !paused && !dev_gone && t->status == LIBUSB_TRANSFER_COMPLETED) {
-        if ((int)(sl - slots) < active_slots) submit_pair(sl);
+        if ((int)(sl - slots) < active_slots) {
+            uint64_t s0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            submit_pair(sl);
+            uint64_t sd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - s0; if (sd > ev_submit_max) ev_submit_max = sd;
+        }
         else sl->parked = 1;                                        // spare slot: wakes up when the queue is deepened
     }
 }
@@ -395,10 +416,33 @@ static void make_realtime(void) {
                                         (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
     if (r != KERN_SUCCESS) printf("could not get real-time scheduling (%d)\n", r);
 }
+// libusb has an internal thread that receives the macOS USB completions and hands them to us. Ours is real-time; that one is not.
+static void raise_libusb_thread(void) {
+    thread_act_array_t th; mach_msg_type_number_t n = 0;
+    if (task_threads(mach_task_self(), &th, &n)) return;
+    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+    double ms = 1e6 * tb.denom / tb.numer;
+    thread_time_constraint_policy_data_t p = { .period = (uint32_t)(8 * ms), .computation = (uint32_t)(0.5 * ms), .constraint = (uint32_t)(2 * ms), .preemptible = 1 };
+    int found = 0; char names[400] = "";
+    for (mach_msg_type_number_t i = 0; i < n; i++) {
+        pthread_t pt = pthread_from_mach_thread_np(th[i]); char nm[64] = "";
+        if (pt) pthread_getname_np(pt, nm, sizeof nm);
+        if (strlen(names) < 330) { strcat(names, nm[0] ? nm : "-"); strcat(names, ","); }
+        if (strstr(nm, "libusb") && libusb_rt && thread_policy_set(th[i], THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS) found++;
+        mach_port_deallocate(mach_task_self(), th[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof *th);
+    printf("libusb thread: %s (threads: %s)\n", found ? "raised to real-time" : libusb_rt ? "NOT found" : "left at normal priority", names);
+    fflush(stdout);
+}
 static void *events(void *arg) {
     (void)arg;
     make_realtime();
-    while (running || inflight > 0) libusb_handle_events_timeout(ctx, &(struct timeval){0, 100000});
+    while (running || inflight > 0) {
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); ev_cbs = 0; ev_submit_max = 0;
+        libusb_handle_events_timeout(ctx, &(struct timeval){0, 100000});
+        if (ev_cbs) { ev_ring[ev_n % 256] = (struct ev_rec){ t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), ev_cbs, (unsigned)(ev_submit_max / 1000) }; ev_n++; }
+    }
     return NULL;
 }
 static void restart_stream(void) {
@@ -687,6 +731,7 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
                 if (memcmp(gpu_scratch, bufs[idx], frame_bytes)) gpu_bad++;
                 if (++gpu_checked == 30) { printf("GPU check: %d of 30 frames differ from the CPU conversion\n", gpu_bad); fflush(stdout); }
             }
+            buf_t[idx] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); buf_sent[idx] = 0;
             pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
             return;
         }
@@ -700,6 +745,7 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
     last_size = buflen[idx];
     { uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt; }
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    buf_t[idx] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); buf_sent[idx] = 0;
     pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
 }
 - (void)stream:(SCStream *)st didStopWithError:(NSError *)e {
@@ -757,6 +803,7 @@ void fl_stop(void) {
         if (inflight <= 0) for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_free_transfer(slots[i].frame[k]); libusb_free_transfer(slots[i].zlp); }
         st_slots = 0;
     }
+    if (off_thread_cbs) printf("completions handled outside our events thread: %lu\n", off_thread_cbs);
     chip_events_stop();
     if (st_h && !dev_gone) { io_err = 0; fl_upd(R_RST, 1u << 15, 1u << 15); }   // blank the output
     if (st_claimed) { libusb_release_interface(h, 0); st_claimed = 0; }
@@ -867,6 +914,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     st_slots = 1;
     running = 1;
     chip_events_start();
+    raise_libusb_thread();
     if (chipdiag && intr_claimed) { diag_801c = fl_rd(0x801C); printf("chip status 0x8000 = 0x%08x, 0x801C = 0x%08x (at start)\n", fl_rd(0x8000), diag_801c); fflush(stdout); }
     if (pthread_create(&events_thread, NULL, events, NULL)) FAIL("cannot start the USB thread");
     st_thread = 1;
@@ -1053,6 +1101,14 @@ static void report_late(void) {              // runs on the engine thread: print
                 n += snprintf(tb + n, sizeof tb - n, " %+ld:%.1f/%.1f", o, (a->done - p->done) / 1e6, (a->done - a->sub) / 1e6);
             }
             printf("%s\n", tb);
+            char eb[500]; int m = snprintf(eb, sizeof eb, "  events thread:");
+            unsigned from = ev_n > 256 ? ev_n - 256 : 0;
+            for (unsigned k = from; k < ev_n && m < 440; k++) {
+                struct ev_rec e = ev_ring[k % 256];
+                if (e.ret + 100000000ull < r.at || e.ret > r.at + 30000000ull) continue;
+                m += snprintf(eb + m, sizeof eb - m, " [%+.0f ms: waited %.1f ms, %d done, resubmit max %u us]", ((double)e.ret - (double)r.at) / 1e6, (e.ret - e.enter) / 1e6, e.cbs, e.submit_us);
+            }
+            printf("%s\n", eb);
         }
         fflush(stdout);
     }

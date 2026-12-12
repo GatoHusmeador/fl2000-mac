@@ -23,6 +23,8 @@ void fl_set_buffering(int deep);
 // Experiments: fixed number of frames in flight (2-6, 0 = normal), chip status register logging, and a deliberate
 // 150 ms starvation of the chip every 20 s to see whether it reports it. Take effect at the next fl_start().
 void fl_set_depth(int n);
+void fl_set_libusb_rt(int on);                                   // give libusb's own thread real-time scheduling
+void fl_latency_stats(double *avg_ms, double *max_ms, unsigned long *n);   // capture -> transfer done, since the last call
 void fl_set_chipdiag(int on);
 void fl_set_starve(int on);
 

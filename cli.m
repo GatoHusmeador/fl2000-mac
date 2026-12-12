@@ -24,6 +24,7 @@ int main(int argc, char **argv) {
             if (getenv("FL_CHUNKS")) fl_set_chunks(atoi(getenv("FL_CHUNKS")));
             fl_set_gpu(getenv("FL_GPU") != NULL);
             fl_set_depth(getenv("FL_DEPTH") ? atoi(getenv("FL_DEPTH")) : 0);
+            fl_set_libusb_rt(getenv("FL_LIBUSB_RT") != NULL);
             fl_set_chipdiag(getenv("FL_CHIPDIAG") != NULL);
             fl_set_starve(getenv("FL_STARVE") != NULL);
             enum fl_format fmt = getenv("FL_C24") ? FL_COMPRESSED24 : getenv("FL_RGB888") ? FL_RGB888 : getenv("FL_RGB565") ? FL_RGB565_DITHER : FL_COMPRESSED;
@@ -46,6 +47,8 @@ int main(int argc, char **argv) {
                     double cpu_ms = cpu - lastcpu; lastcpu = cpu;
                     printf("  process CPU %.0f ms in 5 s (%.1f%% of one core), %.2f ms per converted frame\n", cpu_ms, cpu_ms / 50.0, ef ? cpu_ms / ef : 0.0);
                     printf("  t=%3ds  sent %lu/s  frame %u KB  | USB errors %lu, stalls %d | convert/encode: %lu frames, avg %.2f ms, worst %.2f ms\n", (tick + 1) / 4, (sent - lastsent) / 5, fl_frame_size() / 1024, errs, stalls, ef, eavg, emax);
+                    double lavg, lmax; unsigned long ln; fl_latency_stats(&lavg, &lmax, &ln);
+                    printf("  latency capture->sent: avg %.1f ms, worst %.1f ms over %lu new frames (add ~17 ms scan-out)\n", lavg, lmax, ln);
                     fflush(stdout);
                     lastsent = sent;
                 }
