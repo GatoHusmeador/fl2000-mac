@@ -127,7 +127,9 @@ the ordinary jitter, which suggests it is not simply a shortage of bandwidth.
 - The compressed formats are lossy or limited (15-bit, or 8-8-7 bits for compressed 24-bit) and can show banding.
 - Only 1080p, 720p and 640x480 at 60 Hz; the monitor's other EDID modes are not offered. No HiDPI/Retina scaled modes.
 - The extra display only exists while a user is logged in; it does not appear on the login screen.
-- **No audio.** Output is DVI signalling (no HDMI infoframes). The adapter's audio stream is not supported.
+- **No audio.** Output is DVI signalling (no HDMI infoframes). The adapter appears to have no audio path at all: it exposes no
+  audio interface, the open Linux driver has no audio registers, and the vendor's Windows driver only sets up the HDMI chip's
+  audio block without feeding it. Send sound to the Mac's own output or another device.
 - Night Shift colour is an approximation (black-body curve scaled by its strength); f.lux uses the gamma table it sets.
 
 **Hardware and software**
