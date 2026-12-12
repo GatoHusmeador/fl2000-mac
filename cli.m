@@ -19,7 +19,8 @@ int main(int argc, char **argv) {
         signal(SIGINT, on_sigint);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             char err[256] = "";
-            enum fl_format fmt = getenv("FL_RGB888") ? FL_RGB888 : getenv("FL_RGB565") ? FL_RGB565_DITHER : FL_COMPRESSED;
+            fl_set_buffering(getenv("FL_DEEP") != NULL);
+            enum fl_format fmt = getenv("FL_C24") ? FL_COMPRESSED24 : getenv("FL_RGB888") ? FL_RGB888 : getenv("FL_RGB565") ? FL_RGB565_DITHER : FL_COMPRESSED;
             if (fl_start(mode, fmt, err, sizeof err)) {
                 fprintf(stderr, "failed: %s\n", err);
                 exit(2);

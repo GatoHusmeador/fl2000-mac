@@ -10,7 +10,18 @@ int fl_present(void);
 
 // Wire formats. Compressed uses the chip's run-length decoder (15-bit colour) and needs far
 // less USB bandwidth than the raw formats.
-enum fl_format { FL_COMPRESSED = 0, FL_RGB565_DITHER, FL_RGB565, FL_RGB888 };
+enum fl_format { FL_COMPRESSED = 0, FL_RGB565_DITHER, FL_RGB565, FL_RGB888, FL_COMPRESSED24,
+                FL_AUTO };   // FL_AUTO: like the Windows driver, plain 24-bit on a USB 3 link, compressed on USB 2
+
+// More queued frames = fewer flickers when the USB path is busy, but about 30 ms more lag.
+// Takes effect at the next fl_start().
+void fl_set_buffering(int deep);
+
+// Mode names are "480p"-style strings; pass "auto" to start at the default (1080p).
+// fl_tick() returns -3 when the user picked another resolution in macOS Displays settings;
+// restart with fl_requested_mode().
+const char *fl_current_mode(void);
+const char *fl_requested_mode(void);
 
 // Bring the adapter up in the given mode ("480p", "720p", "1080p"), create the virtual
 // display and start streaming. Blocks for about 3 seconds.

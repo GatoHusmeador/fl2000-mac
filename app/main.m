@@ -9,7 +9,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 
 @interface Delegate : NSObject <NSApplicationDelegate>
 @property(strong) NSStatusItem *item;
-@property(strong) NSMenuItem *statusLine, *enableItem, *loginItem;
+@property(strong) NSMenuItem *statusLine, *enableItem, *loginItem, *deepItem;
 @property(strong) NSArray<NSMenuItem *> *modeItems, *colourItems;
 @property(strong) dispatch_queue_t q;             // serial queue for every engine call
 @property(strong) dispatch_source_t timer;
@@ -27,20 +27,32 @@ static NSArray *kModes, *kColourTitles;
 
 - (NSUserDefaults *)d { return NSUserDefaults.standardUserDefaults; }
 - (BOOL)enabled { return ![self.d boolForKey:@"disabled"]; }
-- (NSString *)mode { return [self.d stringForKey:@"mode"] ?: @"1080p"; }
-- (NSInteger)colour { return [self.d integerForKey:@"format"]; }          // enum fl_format; 0 = compressed
+- (NSString *)mode { return [self.d stringForKey:@"mode"] ?: @"auto"; }
+- (NSInteger)colour { return [self.d objectForKey:@"format"] ? [self.d integerForKey:@"format"] : FL_AUTO; }   // enum fl_format
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     // log to a file in ~/Library/Logs (trim when large)
     NSString *log = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/FL2000Display.log"];
     NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:log error:nil];
     if ([attr fileSize] > 1000000) [NSFileManager.defaultManager removeItemAtPath:log error:nil];
-    freopen(log.fileSystemRepresentation, "a", stdout); freopen(log.fileSystemRepresentation, "a", stderr);
+    {   // everything the engine prints goes through a pipe so each line gets a time of day
+        FILE *lf = fopen(log.fileSystemRepresentation, "a"); int fds[2];
+        if (lf && !pipe(fds)) {
+            dup2(fds[1], 1); dup2(fds[1], 2); int rd = fds[0];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                FILE *in = fdopen(rd, "r"); char line[1024];
+                while (fgets(line, sizeof line, in)) {
+                    time_t t = time(NULL); struct tm tm; char ts[16]; localtime_r(&t, &tm); strftime(ts, sizeof ts, "%H:%M:%S ", &tm);
+                    fputs(ts, lf); fputs(line, lf); fflush(lf);
+                }
+            });
+        }
+    }
     setvbuf(stdout, NULL, _IOLBF, 0); setvbuf(stderr, NULL, _IOLBF, 0);
     printf("---- FL2000 Display started %s\n", NSDate.date.description.UTF8String);
 
     kModes = @[ @"720p", @"1080p", @"480p" ];
-    kColourTitles = @[ @"Compressed (recommended)", @"16-bit raw, dithered", @"16-bit raw", @"24-bit raw (720p or lower)" ];
+    kColourTitles = @[ @"Compressed 16-bit", @"16-bit raw, dithered", @"16-bit raw", @"24-bit raw", @"Compressed 24-bit (experimental)", @"Auto (recommended): 24-bit on USB 3, compressed on USB 2" ];
 
     // A menu-bar app is a background app: without this macOS throttles its timers and threads
     // (App Nap) and the USB stream stalls every few seconds.
@@ -79,22 +91,6 @@ static NSArray *kModes, *kColourTitles;
     self.enableItem.target = self;
     [m addItem:self.enableItem];
 
-    NSMenuItem *rm = [[NSMenuItem alloc] initWithTitle:@"Resolution" action:nil keyEquivalent:@""];
-    NSMenu *rs = [[NSMenu alloc] init]; NSMutableArray *mi = [NSMutableArray array];
-    for (NSString *s in kModes) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[s stringByAppendingString:@" (60 Hz)"] action:@selector(pickMode:) keyEquivalent:@""];
-        it.target = self; it.representedObject = s; [rs addItem:it]; [mi addObject:it];
-    }
-    rm.submenu = rs; self.modeItems = mi; [m addItem:rm];
-
-    NSMenuItem *cm = [[NSMenuItem alloc] initWithTitle:@"Picture format" action:nil keyEquivalent:@""];
-    NSMenu *cs = [[NSMenu alloc] init]; NSMutableArray *ci = [NSMutableArray array];
-    for (NSUInteger i = 0; i < kColourTitles.count; i++) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:kColourTitles[i] action:@selector(pickColour:) keyEquivalent:@""];
-        it.target = self; it.tag = i; [cs addItem:it]; [ci addObject:it];
-    }
-    cm.submenu = cs; self.colourItems = ci; [m addItem:cm];
-
     [m addItem:NSMenuItem.separatorItem];
     self.loginItem = [[NSMenuItem alloc] initWithTitle:@"Open at login" action:@selector(toggleLogin:) keyEquivalent:@""];
     self.loginItem.target = self; [m addItem:self.loginItem];
@@ -111,7 +107,7 @@ static NSArray *kModes, *kColourTitles;
         AppState st = self.state; NSString *msg = self.message;
         NSString *line, *sym = @"display";
         switch (st) {
-            case StRunning:  line = [NSString stringWithFormat:@"Streaming %@", [self mode]]; break;
+            case StRunning:  line = [NSString stringWithFormat:@"Streaming %s", fl_current_mode()]; break;
             case StStarting: line = @"Starting…"; break;
             case StWaiting:  line = @"Waiting for the adapter (plug it in)"; sym = @"display.trianglebadge.exclamationmark"; break;
             case StDisabled: line = @"Off"; sym = @"display.slash"; break;
@@ -122,8 +118,6 @@ static NSArray *kModes, *kColourTitles;
         NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"FL2000 Display"];
         self.item.button.image = img;
         self.enableItem.state = [self enabled] ? NSControlStateValueOn : NSControlStateValueOff;
-        for (NSMenuItem *it in self.modeItems) it.state = [it.representedObject isEqual:[self mode]] ? NSControlStateValueOn : NSControlStateValueOff;
-        for (NSMenuItem *it in self.colourItems) it.state = it.tag == [self colour] ? NSControlStateValueOn : NSControlStateValueOff;
         self.loginItem.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     });
 }
@@ -138,6 +132,10 @@ static NSArray *kModes, *kColourTitles;
 }
 - (void)pickColour:(NSMenuItem *)it {
     [self.d setInteger:it.tag forKey:@"format"];
+    dispatch_async(self.q, ^{ [self applySettings]; });
+}
+- (void)toggleDeep:(id)s {
+    [self.d setBool:![self.d boolForKey:@"deepbuf"] forKey:@"deepbuf"];
     dispatch_async(self.q, ^{ [self applySettings]; });
 }
 - (void)toggleLogin:(id)s {
@@ -182,6 +180,7 @@ static NSArray *kModes, *kColourTitles;
         // No fl_present() poll here: enumerating USB while streaming disturbs the adapter. Unplugging is
         // detected from the transfer errors (fl_tick returns -1).
         if (r) {
+            if (r == -3) [self.d setObject:[NSString stringWithUTF8String:fl_requested_mode()] forKey:@"mode"];
             printf("stream ended (%d); stopping\n", r);
             fl_stop();
             self.state = [self enabled] ? StWaiting : StDisabled;
@@ -210,6 +209,7 @@ static NSArray *kModes, *kColourTitles;
     self.state = StStarting; [self refreshUI];
     char err[256] = "";
     NSInteger c = [self colour];
+    fl_set_buffering([self.d objectForKey:@"deepbuf"] ? [self.d boolForKey:@"deepbuf"] : YES);   // deep by default: a late frame shows as a flash
     int rc = fl_start([[self mode] UTF8String], (enum fl_format)c, err, sizeof err);
     if (rc) {
         printf("start failed: %s\n", err);

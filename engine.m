@@ -21,6 +21,8 @@
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
+#import <dlfcn.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
@@ -86,6 +88,56 @@ static uint32_t i2c_dword(int read, unsigned off, uint32_t data) {
     if (!(st & SC_DONE) || (st & SC_STATUS)) { fprintf(stderr, "i2c off 0x%02x failed, status 0x%08x\n", off, st); io_err = 1; return 0; }
     return read ? fl_rd(R_I2C_RD) : 0;
 }
+// The adapter carries a small USB drive with its installers. Windows never gives it a driver; macOS mounts it, so eject it.
+static NSData *run_tool(NSArray *args) {
+    NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = args;
+    NSPipe *p = [NSPipe pipe]; t.standardOutput = p; t.standardError = [NSPipe pipe];
+    if (![t launchAndReturnError:nil]) return nil;
+    NSData *d = [p.fileHandleForReading readDataToEndOfFile]; [t waitUntilExit];
+    return t.terminationStatus ? nil : d;
+}
+static void hide_drive(void) {
+    NSData *d = run_tool(@[@"info", @"-plist", @"/Volumes/DRIVER"]);
+    if (!d) return;                                          // not mounted
+    NSDictionary *i = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:nil];
+    if (![i[@"BusProtocol"] isEqual:@"USB"] || [i[@"TotalSize"] unsignedLongLongValue] > (32ull << 20) || !i[@"DeviceIdentifier"]) return;
+    printf("adapter's installer drive: %s\n", run_tool(@[@"eject", i[@"DeviceIdentifier"]]) ? "ejected" : "could not eject"); fflush(stdout);
+}
+
+// ---------------- EDID: the monitor's identity block, read through the adapter like the Windows driver ----------------
+static struct { int valid; char name[16]; unsigned vendor, product, serial, mm_w, mm_h, pref_w, pref_h; double prim[8]; } edid;
+static int ddc_dword(unsigned off, uint32_t *out) {
+    fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x50 | (1u << 7) | (off << 8));
+    uint32_t st = 0;
+    for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
+    if (io_err || !(st & SC_DONE) || (st & SC_STATUS)) return -1;
+    *out = fl_rd(R_I2C_RD);
+    return 0;
+}
+static void read_edid(void) {
+    memset(&edid, 0, sizeof edid);
+    uint8_t b[256] = {0}; int n = 0;
+    for (unsigned off = 0; off < 128 && !io_err; off += 4) {
+        uint32_t v; if (ddc_dword(off, &v)) break;
+        memcpy(b + off, &v, 4); n = off + 4;
+    }
+    static const uint8_t hdr[8] = {0, 255, 255, 255, 255, 255, 255, 0};
+    unsigned sum = 0; for (int i = 0; i < 128; i++) sum += b[i];
+    if (n < 128 || memcmp(b, hdr, 8) || (sum & 255)) { printf("monitor identity (EDID) not available; using a generic one\n"); return; }
+    edid.valid = 1;
+    edid.vendor = (b[8] << 8) | b[9]; edid.product = b[10] | b[11] << 8;
+    edid.serial = b[12] | b[13] << 8 | b[14] << 16 | (unsigned)b[15] << 24;
+    edid.mm_w = b[21] * 10; edid.mm_h = b[22] * 10;
+    unsigned lo[2] = { b[25], b[26] };                      // low 2 bits of each chromaticity value
+    for (int k = 0; k < 8; k++) edid.prim[k] = ((b[27 + k] << 2) | ((lo[k / 4] >> (6 - 2 * (k % 4))) & 3)) / 1024.0;
+    for (int o = 54; o < 126; o += 18) {
+        const uint8_t *d = b + o;
+        if (d[0] || d[1]) { if (!edid.pref_w) { edid.pref_w = d[2] | (d[4] >> 4) << 8; edid.pref_h = d[5] | (d[7] >> 4) << 8; } }
+        else if (d[3] == 0xfc) { memcpy(edid.name, d + 5, 13); for (int i = 0; i < 13; i++) if (edid.name[i] == '\n') edid.name[i] = 0; }
+    }
+    printf("monitor: %s (%ux%u native)\n", edid.name[0] ? edid.name : "unnamed", edid.pref_w, edid.pref_h);
+}
+
 static uint8_t it_rd(unsigned reg) { return (i2c_dword(1, reg & ~3u, 0) >> ((reg & 3) * 8)) & 0xff; }
 static void it_wr(unsigned reg, uint8_t v) {
     if (verbose) printf("    IT66121[0x%02x] <- 0x%02x\n", reg, v);
@@ -178,6 +230,7 @@ static void set_pll(const struct pll *p) {
 @property(nonatomic, retain) NSString *name;
 @property(nonatomic) unsigned int maxPixelsWide, maxPixelsHigh;
 @property(nonatomic) CGSize sizeInMillimeters;
+@property(nonatomic) CGPoint redPrimary, greenPrimary, bluePrimary, whitePoint;
 @property(nonatomic) unsigned int productID, vendorID, serialNum;
 @property(nonatomic, retain) dispatch_queue_t queue;
 @end
@@ -192,7 +245,20 @@ static void set_pll(const struct pll *p) {
 #define SLOTS 6
 #define NBUF 10
 static unsigned W, H, frame_bytes, bpp = 2;
-static int compressed = 1;
+static int compressed = 1, comp24 = 0;
+static int nslots = 4, deep_buf = 0;
+// Colour tint: f.lux, Night Shift and friends set a gamma table on the display. The capture is taken
+// before that is applied, so we read the table's white point and scale the frames ourselves.
+static volatile int tint_on = 0;
+static int tint_poll = 0;
+static const char *cur_mode = "1080p";
+static char req_mode[8] = "";
+const char *fl_current_mode(void) { return cur_mode; }
+const char *fl_requested_mode(void) { return req_mode; }
+static volatile uint8_t tint_r = 255, tint_g = 255, tint_b = 255;
+static inline uint8x8_t sc8(uint8x8_t v, uint8x8_t g) { return vrshrn_n_u16(vmull_u8(v, g), 8); }
+static inline uint8x16_t sc16(uint8x16_t v, uint8x8_t g) { return vcombine_u8(sc8(vget_low_u8(v), g), sc8(vget_high_u8(v), g)); }
+void fl_set_buffering(int deep) { deep_buf = deep; }
 static uint8_t *bufs[NBUF];
 static unsigned buflen[NBUF];             // bytes to send for each buffer
 static volatile unsigned last_size = 0;
@@ -262,11 +328,11 @@ static void *events(void *arg) {
 }
 static void restart_stream(void) {
     paused = 1;
-    for (int i = 0; i < SLOTS; i++) { libusb_cancel_transfer(slots[i].frame); libusb_cancel_transfer(slots[i].zlp); }
+    for (int i = 0; i < nslots; i++) { libusb_cancel_transfer(slots[i].frame); libusb_cancel_transfer(slots[i].zlp); }
     for (int i = 0; i < 50 && inflight > 0; i++) usleep(20000);
     libusb_clear_halt(h, EP_OUT);
     paused = 0;
-    for (int i = 0; i < SLOTS; i++) submit_pair(&slots[i]);
+    for (int i = 0; i < nslots; i++) submit_pair(&slots[i]);
 }
 
 // ---------------- BGRA (macOS) -> wire format: drop alpha, then swap the two dwords of every 8-byte word
@@ -285,6 +351,7 @@ static void convert(const uint8_t *src, size_t stride, uint8_t *dst) {
             uint16_t *o = (uint16_t *)d;
             for (; x + 8 <= W; x += 8) {
                 uint8x8x4_t p = vld4_u8(s + x * 4);          // B G R A
+                if (tint_on) { p.val[0] = sc8(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc8(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc8(p.val[2], vdup_n_u8(tint_r)); }
                 if (dither) {                                  // 4x4 ordered dither before truncation
                     uint8x8_t n5 = vld1_u8(bay5[y & 3]), n6 = vld1_u8(bay6[y & 3]);
                     p.val[0] = vqadd_u8(p.val[0], n5); p.val[1] = vqadd_u8(p.val[1], n6); p.val[2] = vqadd_u8(p.val[2], n5);
@@ -299,6 +366,7 @@ static void convert(const uint8_t *src, size_t stride, uint8_t *dst) {
         }
         for (; x + 16 <= W; x += 16) {
             uint8x16x4_t p = vld4q_u8(s + x * 4);
+            if (tint_on) { p.val[0] = sc16(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc16(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc16(p.val[2], vdup_n_u8(tint_r)); }
             uint8x16x3_t o = {{p.val[0], p.val[1], p.val[2]}};
             vst3q_u8(d + x * 3, o);
         }
@@ -351,6 +419,7 @@ static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
         uint8x8_t nv = vdup_n_u8(nudge);
         for (; x + 8 <= W; x += 8) {                    // BGRA -> 0RRRRRGGGGGBBBBB
             uint8x8x4_t p = vld4_u8(s + x * 4);
+            if (tint_on) { p.val[0] = sc8(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc8(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc8(p.val[2], vdup_n_u8(tint_r)); }
             p.val[0] = vqadd_u8(p.val[0], nv); p.val[1] = vqadd_u8(p.val[1], nv); p.val[2] = vqadd_u8(p.val[2], nv);
             uint16x8_t v = vshrq_n_u16(vshll_n_u8(p.val[2], 8), 1);
             v = vsriq_n_u16(v, vshll_n_u8(p.val[1], 8), 6);
@@ -381,6 +450,60 @@ static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
     return size;
 }
 
+// 24-bit variant: 3-byte units. Literal pixel = B, G, (R >> 1) | 0x80 (red keeps 7 bits); repeat count =
+// 3-byte little-endian number with the top bit clear (max 0x7fffff).
+static inline unsigned put_run24(uint8_t *o, unsigned n, uint32_t px, unsigned len) {
+    while (len) {
+        o[n++] = px & 0xff; o[n++] = (px >> 8) & 0xff; o[n++] = ((px >> 17) & 0x7f) | 0x80; len--;
+        if (len) { unsigned c = len > 0x7fffff ? 0x7fffff : len; o[n++] = c & 0xff; o[n++] = (c >> 8) & 0xff; o[n++] = (c >> 16) & 0x7f; len -= c; }
+    }
+    return n;
+}
+static unsigned finish_stream24(uint8_t *o, unsigned n) {
+    while (n % 8) o[n++] = 0x80;
+    uint64_t *q = (uint64_t *)o;
+    for (unsigned i = 0; i < n / 8; i++) q[i] = (q[i] >> 32) | (q[i] << 32);
+    return n;
+}
+// Pixels whose channels differ only in the lowest TOL_BITS bits count as equal, so smooth gradients form
+// runs. The run shows its first pixel, so the error is at most (2^TOL_BITS - 1) shades per channel.
+static int tol_bits = 2;
+static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
+    static uint32_t line[1920 + 8];
+    unsigned n = 0, run = 0;
+    uint32_t first = 0;
+    uint32_t ch = (0xffu << tol_bits) & 0xff, M = ch | ch << 8 | ch << 16;
+    uint64_t M2 = ((uint64_t)M << 32) | M;
+    for (unsigned y = 0; y < H; y++) {
+        const uint8_t *s = src + y * stride;
+        unsigned x = 0;
+        for (; x + 8 <= W; x += 8) {                    // BGRA -> B | G<<8 | (R & 0xfe)<<16
+            uint8x8x4_t p = vld4_u8(s + x * 4);
+            if (tint_on) { p.val[0] = sc8(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc8(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc8(p.val[2], vdup_n_u8(tint_r)); }
+            p.val[2] = vand_u8(p.val[2], vdup_n_u8(0xfe)); p.val[3] = vdup_n_u8(0);
+            vst4_u8((uint8_t *)(line + x), p);
+        }
+        for (; x < W; x++) line[x] = s[x*4] | (s[x*4+1] << 8) | ((s[x*4+2] & 0xfe) << 16);
+        x = 0;
+        while (x < W) {
+            if (run) {
+                uint64_t first2 = ((uint64_t)first << 32) | first;
+                while (x + 2 <= W) {
+                    uint64_t two; memcpy(&two, line + x, 8);
+                    if ((two ^ first2) & M2) break;
+                    run += 2; x += 2;
+                }
+                if (x >= W) break;
+                if (!((line[x] ^ first) & M)) { run++; x++; continue; }
+                n = put_run24(dst, n, first, run);
+            }
+            first = line[x++]; run = 1;
+        }
+    }
+    if (run) n = put_run24(dst, n, first, run);
+    return finish_stream24(dst, n);
+}
+
 @interface Cap : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 @implementation Cap
@@ -401,7 +524,8 @@ static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
     pthread_mutex_unlock(&mu);
     if (idx < 0) return;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    if (compressed) buflen[idx] = encode(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
+    if (comp24) buflen[idx] = encode24(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
+    else if (compressed) buflen[idx] = encode(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
     else { convert(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]); buflen[idx] = frame_bytes; }
     last_size = buflen[idx];
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
@@ -428,6 +552,7 @@ static int wait_sem(dispatch_semaphore_t s, double secs) {
 
 void fl_set_verbose(int v) { verbose = v; }
 
+static int link_speed = 0;
 int fl_present(void) {
     static libusb_context *scan;
     if (!scan && libusb_init(&scan)) return 0;
@@ -436,7 +561,7 @@ int fl_present(void) {
     int found = 0;
     for (ssize_t i = 0; i < n; i++) {
         struct libusb_device_descriptor d;
-        if (!libusb_get_device_descriptor(list[i], &d) && d.idVendor == 0x1d5c && d.idProduct == 0x2000) found = 1;
+        if (!libusb_get_device_descriptor(list[i], &d) && d.idVendor == 0x1d5c && d.idProduct == 0x2000) { found = 1; link_speed = libusb_get_device_speed(list[i]); }
     }
     if (n >= 0) libusb_free_device_list(list, 1);
     return found;
@@ -452,12 +577,12 @@ void fl_stop(void) {
     running = 0;
     if (st_slots) {
         paused = 1;
-        for (int i = 0; i < SLOTS; i++) { libusb_cancel_transfer(slots[i].frame); libusb_cancel_transfer(slots[i].zlp); }
+        for (int i = 0; i < nslots; i++) { libusb_cancel_transfer(slots[i].frame); libusb_cancel_transfer(slots[i].zlp); }
         for (int i = 0; i < 100 && inflight > 0; i++) usleep(10000);
     }
     if (st_thread) { pthread_join(events_thread, NULL); st_thread = 0; }
     if (st_slots) {
-        if (inflight <= 0) for (int i = 0; i < SLOTS; i++) { libusb_free_transfer(slots[i].frame); libusb_free_transfer(slots[i].zlp); }
+        if (inflight <= 0) for (int i = 0; i < nslots; i++) { libusb_free_transfer(slots[i].frame); libusb_free_transfer(slots[i].zlp); }
         st_slots = 0;
     }
     if (st_h && !dev_gone) { io_err = 0; fl_upd(R_RST, 1u << 15, 1u << 15); }   // blank the output
@@ -474,15 +599,24 @@ void fl_stop(void) {
 unsigned fl_frame_size(void) { return last_size; }
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
+    if (!strcmp(want, "auto")) want = "1080p";
     struct mode m = {0};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
         if (!strcmp(modes[i].name, want)) m = modes[i];
     if (!m.name) { snprintf(err, errlen, "unknown mode %s", want); return -1; }
 
+    if (format == FL_AUTO) {
+        fl_present();                                       // reads the link speed
+        format = link_speed >= LIBUSB_SPEED_SUPER ? FL_RGB888 : FL_COMPRESSED;
+        printf("link speed %s: using %s\n", link_speed >= LIBUSB_SPEED_SUPER ? "USB 3" : "USB 2 or unknown", format == FL_RGB888 ? "24-bit raw" : "compressed");
+    }
     io_err = 0; dev_gone = 0; cap_dead = 0; running = 0; paused = 0; inflight = 0;
-    frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0;
+    frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0; tint_poll = 0; cur_mode = m.name;
     memset(users, 0, sizeof users);
-    compressed = format == FL_COMPRESSED;
+    comp24 = format == FL_COMPRESSED24;
+    compressed = format == FL_COMPRESSED || comp24;
+    nslots = deep_buf ? 6 : 4; tint_on = 0;
+    if (getenv("FL_TOL")) tol_bits = atoi(getenv("FL_TOL"));
     bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER; init_dither();
     level = 0;
     row_dither = getenv("FL_DITHER") != NULL;      // off by default: it doubled stalls in testing
@@ -493,7 +627,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (mode_calc(&m, &modepll)) FAIL("cannot reach the %s pixel clock", want);
     for (int i = 0; i < NBUF; i++) {                      // start with black frames
         bufs[i] = calloc(1, (size_t)W * H * 3 + 16);
-        buflen[i] = compressed ? finish_stream((uint16_t *)bufs[i], put_run((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
+        buflen[i] = comp24 ? finish_stream24(bufs[i], put_run24(bufs[i], 0, 0, W * H))
+                  : compressed ? finish_stream((uint16_t *)bufs[i], put_run((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
     }
     last_size = buflen[0];
 
@@ -504,6 +639,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     st_h = 1;
     if (libusb_claim_interface(h, 0) || libusb_set_interface_alt_setting(h, 0, 1)) FAIL("cannot claim the adapter (another copy running?)");
     st_claimed = 1;
+    hide_drive();
 
     fl_upd(R_RST, 1u << 15, 1u << 15); usleep(10000);
     set_pll(&nominal);
@@ -517,6 +653,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     uint32_t id = i2c_dword(1, 0, 0);
     if (io_err) FAIL("USB register access failed");
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
+    read_edid();
     set_pll(&modepll);
     fl_wr(R_HS1, (m.hd << 16) | m.ht);
     fl_wr(R_HS2, ((m.hse - m.hss) << 16) | (m.ht - m.hss + 1));
@@ -528,7 +665,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     fl_upd(R_PXCLK, 1u << 0, 1u << 0);
     fl_upd(R_PXCLK, 1u << 6, 0);
     if (compressed) {
-        fl_upd(R_PXCLK, 1u << 31, 1u << 31);            // RGB555 wire format
+        if (!comp24) fl_upd(R_PXCLK, 1u << 31, 1u << 31);   // RGB555 wire format (24-bit mode: no format bit)
         fl_upd(R_PXCLK, 1u << 24, 1u << 24);            // hardware decompression
     } else if (bpp == 2) fl_upd(R_PXCLK, 1u << 6, 1u << 6);   // RGB565 wire format
     fl_upd(R_PXCLK, 1u << 7, 1u << 7);
@@ -538,7 +675,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (io_err) FAIL("USB register access failed");
 
     libusb_clear_halt(h, EP_OUT);
-    for (int i = 0; i < SLOTS; i++) {
+    for (int i = 0; i < nslots; i++) {
         slots[i].frame = libusb_alloc_transfer(0);
         slots[i].zlp = libusb_alloc_transfer(0);
         libusb_fill_bulk_transfer(slots[i].zlp, h, EP_OUT, (unsigned char *)"", 0, zlp_cb, &slots[i], 10000);
@@ -548,7 +685,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     running = 1;
     if (pthread_create(&events_thread, NULL, events, NULL)) FAIL("cannot start the USB thread");
     st_thread = 1;
-    for (int i = 0; i < SLOTS; i++) {
+    for (int i = 0; i < nslots; i++) {
         slots[i].buf = acquire_latest();
         libusb_fill_bulk_transfer(slots[i].frame, h, EP_OUT, bufs[slots[i].buf], buflen[slots[i].buf], frame_cb, &slots[i], 10000);
         if (libusb_submit_transfer(slots[i].frame) || libusb_submit_transfer(slots[i].zlp)) { stream_errors++; release_buf(slots[i].buf); }
@@ -570,7 +707,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     it_upd(0xC1, 0x01, 0);
     it_wr(0xC6, 0x03);
     if (io_err) FAIL("USB register access failed (bridge setup)");
-    printf("adapter up: %ux%u (%s)\n", W, H, compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
+    printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
 
     // virtual display + capture
     __block CGVirtualDisplay *vd = nil;
@@ -578,13 +715,22 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     unsigned vw = W, vh = H;
     on_main(^{
         CGVirtualDisplayDescriptor *d = [[CGVirtualDisplayDescriptor alloc] init];
-        d.name = @"USB display (FL2000)"; d.maxPixelsWide = vw; d.maxPixelsHigh = vh;
-        d.sizeInMillimeters = CGSizeMake(509, 286); d.vendorID = 0x1d5c; d.productID = 0x2000; d.serialNum = 1;
+        d.name = edid.valid && edid.name[0] ? [NSString stringWithUTF8String:edid.name] : @"USB display (FL2000)";
+        d.maxPixelsWide = 1920; d.maxPixelsHigh = 1080;
+        d.sizeInMillimeters = edid.mm_w ? CGSizeMake(edid.mm_w, edid.mm_h) : CGSizeMake(509, 286);
+        d.vendorID = edid.valid ? edid.vendor : 0x1d5c; d.productID = edid.valid ? edid.product : 0x2000; d.serialNum = edid.valid ? edid.serial : 1;
+        if (edid.valid && [d respondsToSelector:@selector(setRedPrimary:)]) {
+            d.redPrimary = CGPointMake(edid.prim[0], edid.prim[1]); d.greenPrimary = CGPointMake(edid.prim[2], edid.prim[3]);
+            d.bluePrimary = CGPointMake(edid.prim[4], edid.prim[5]); d.whitePoint = CGPointMake(edid.prim[6], edid.prim[7]);
+        }
         d.queue = dispatch_get_main_queue();
         vd = [[CGVirtualDisplay alloc] initWithDescriptor:d];
         CGVirtualDisplaySettings *vs = [[CGVirtualDisplaySettings alloc] init];
         vs.hiDPI = 0;
-        vs.modes = @[ [[CGVirtualDisplayMode alloc] initWithWidth:vw height:vh refreshRate:60] ];
+        NSMutableArray *ml = [NSMutableArray arrayWithObject:[[CGVirtualDisplayMode alloc] initWithWidth:vw height:vh refreshRate:60]];
+        for (unsigned k = 0; k < sizeof modes / sizeof *modes; k++)           // the other modes, chosen in macOS Displays settings
+            if (modes[k].hd != vw || modes[k].vd != vh) [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:modes[k].hd height:modes[k].vd refreshRate:60]];
+        vs.modes = ml;
         vok = vd && [vd applySettings:vs];
         vdisplay = vd;
     });
@@ -621,8 +767,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
                               serr ? serr.localizedDescription.UTF8String : "not offered");
     SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-    cfg.width = W; cfg.height = H; cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = 5; cfg.showsCursor = YES;
+    cfg.width = W; cfg.height = H; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
+    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = deep_buf ? 5 : 3; cfg.showsCursor = YES;
     cap = [[Cap alloc] init];
     stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
     NSError *e2 = nil;
@@ -645,8 +791,64 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
 static unsigned long tk_last = 0;
 static int tk_stalled = 0, tk_attempts = 0;
 
+
+// Night Shift is not applied through the gamma tables, so ask CoreBrightness. Returns per-channel gains (1 = no tint).
+typedef struct { int hour, minute; } NSTime;
+typedef struct { char active, enabled, sunSchedulePermitted; int mode; NSTime from, to; unsigned long long disableFlags; char available; } NSStatus;
+static void night_shift_gains(float g[3]) {
+    static id client; static int tried;
+    g[0] = g[1] = g[2] = 1;
+    if (!tried) {
+        tried = 1;
+        dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW);
+        Class c = NSClassFromString(@"CBBlueLightClient");
+        if (c) client = [[c alloc] init];
+    }
+    if (!client) return;
+    NSStatus st; memset(&st, 0, sizeof st);
+    if (!((BOOL (*)(id, SEL, NSStatus *))objc_msgSend)(client, NSSelectorFromString(@"getBlueLightStatus:"), &st) || !st.enabled || !st.active) return;
+    float strength = 1, cct = 2700;
+    ((BOOL (*)(id, SEL, float *))objc_msgSend)(client, NSSelectorFromString(@"getStrength:"), &strength);
+    ((BOOL (*)(id, SEL, float *))objc_msgSend)(client, NSSelectorFromString(@"getCCT:"), &cct);
+    if (cct < 1000 || cct > 6500) return;
+    float t = cct / 100.f;                                      // black-body approximation, relative to a 6500 K white
+    float r = 1.0f, gg = fminf(1.f, fmaxf(0.f, (99.4708f * logf(t) - 161.1196f) / 255.f)), bb = t >= 66 ? 1.f : fminf(1.f, fmaxf(0.f, (138.5177f * logf(t - 10) - 305.0448f) / 255.f));
+    strength = fminf(1.f, fmaxf(0.f, strength));
+    g[0] = 1 + strength * (r - 1); g[1] = 1 + strength * (gg - 1); g[2] = 1 + strength * (bb - 1);
+}
+
+// The tint comes from f.lux style gamma tables on the virtual display and from Night Shift. A tint that
+// reads as neutral for a moment (the other app re-applying it) is not switched off until it stays neutral.
+static void update_tint(void) {
+    if (!vdisplay) return;
+    static int neutral_polls;
+    float gain[3] = {1, 1, 1};
+    CGGammaValue r[256], g[256], b[256]; uint32_t cnt = 0;
+    if (!CGGetDisplayTransferByTable(vdisplay.displayID, 256, r, g, b, &cnt) && cnt) { gain[0] = r[cnt-1]; gain[1] = g[cnt-1]; gain[2] = b[cnt-1]; }
+    float ns[3]; night_shift_gains(ns);
+    for (int k = 0; k < 3; k++) gain[k] *= ns[k];
+    int tinted = gain[0] < 0.99f || gain[1] < 0.99f || gain[2] < 0.99f;
+    if (!tinted && tint_on && ++neutral_polls < 8) return;       // wait about 2 s before dropping the tint
+    if (tinted) neutral_polls = 0;
+    tint_r = (uint8_t)fminf(255.f, gain[0] * 256.f); tint_g = (uint8_t)fminf(255.f, gain[1] * 256.f); tint_b = (uint8_t)fminf(255.f, gain[2] * 256.f);
+    if (tinted != tint_on) { printf("colour tint %s (R %.2f G %.2f B %.2f)\n", tinted ? "on" : "off", gain[0], gain[1], gain[2]); fflush(stdout); }
+    tint_on = tinted;
+}
+
 int fl_tick(void) {
     if (!running) return 0;
+    ++tint_poll;
+    update_tint();                                        // every 250 ms: Night Shift slider changes follow almost at once
+    if (tint_poll > 12 && tint_poll % 4 == 1 && vdisplay) {      // did the user pick another resolution in Displays settings?
+        CGDisplayModeRef dm = CGDisplayCopyDisplayMode(vdisplay.displayID);
+        if (dm) {
+            unsigned w = (unsigned)CGDisplayModeGetWidth(dm), hh = (unsigned)CGDisplayModeGetHeight(dm);
+            CGDisplayModeRelease(dm);
+            if (w != W || hh != H)
+                for (unsigned k = 0; k < sizeof modes / sizeof *modes; k++)
+                    if (modes[k].hd == w && modes[k].vd == hh) { snprintf(req_mode, sizeof req_mode, "%s", modes[k].name); printf("resolution changed to %s in Displays settings\n", req_mode); return -3; }
+        }
+    }
     if (dev_gone) return -1;
     if (cap_dead) return -2;
     if (frames_done != tk_last) {

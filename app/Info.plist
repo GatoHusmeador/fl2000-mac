@@ -7,7 +7,7 @@
 	<key>CFBundleIdentifier</key><string>com.gatohusmeador.fl2000display</string>
 	<key>CFBundleExecutable</key><string>FL2000Display</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.2.0-alpha</string>
+	<key>CFBundleShortVersionString</key><string>0.3.0-alpha</string>
 	<key>CFBundleVersion</key><string>2</string>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSUIElement</key><true/>
