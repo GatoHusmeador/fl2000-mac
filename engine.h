@@ -20,6 +20,9 @@ void fl_set_buffering(int deep);
 // Mode names are "480p"-style strings; pass "auto" to start at the default (1080p).
 // fl_tick() returns -3 when the user picked another resolution in macOS Displays settings;
 // restart with fl_requested_mode().
+// Optional experiment: send each frame as n back-to-back bulk transfers (1 = one transfer). Takes effect at the next fl_start().
+void fl_set_chunks(int n);
+
 const char *fl_current_mode(void);
 const char *fl_requested_mode(void);
 

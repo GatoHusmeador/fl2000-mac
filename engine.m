@@ -279,7 +279,10 @@ static volatile unsigned long frames_done = 0, stream_errors = 0, captured = 0;
 static volatile int inflight = 0;
 static int stall_events = 0;
 
-struct slot { struct libusb_transfer *frame, *zlp; int buf; volatile int parked; };
+#define MAXCH 16
+struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; };
+static int nch = 1;                                       // frame chunks per transfer (1 = whole frame in one transfer)
+void fl_set_chunks(int n) { nch = n < 1 ? 1 : n > MAXCH ? MAXCH : n; }
 static struct slot slots[SLOTS];
 static pthread_t events_thread;
 
@@ -290,11 +293,17 @@ static void note_status(enum libusb_transfer_status s) {
     if (s == LIBUSB_TRANSFER_NO_DEVICE) dev_gone = 1;
     if (s != LIBUSB_TRANSFER_COMPLETED && s != LIBUSB_TRANSFER_CANCELLED) stream_errors++;
 }
+static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void submit_pair(struct slot *sl) {
     sl->buf = acquire_latest();
-    libusb_fill_bulk_transfer(sl->frame, h, EP_OUT, bufs[sl->buf], buflen[sl->buf], NULL, sl, 10000);
-    sl->frame->callback = NULL;
-    int r = libusb_submit_transfer(sl->frame);
+    unsigned len = buflen[sl->buf], off = 0, per = nch > 1 ? (((len / nch) + 1023) & ~1023u) : len;
+    int r = 0;
+    for (int k = 0; k < nch && off < len && !r; k++) {
+        unsigned cl = (k == nch - 1 || off + per >= len) ? len - off : per;
+        libusb_fill_bulk_transfer(sl->frame[k], h, EP_OUT, bufs[sl->buf] + off, cl, frame_cb, sl, 10000);
+        r = libusb_submit_transfer(sl->frame[k]);
+        off += cl;
+    }
     if (r) { if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1; stream_errors++; release_buf(sl->buf); return; }
     r = libusb_submit_transfer(sl->zlp);
     if (r) { if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1; stream_errors++; release_buf(sl->buf); return; }
@@ -341,7 +350,7 @@ static void *events(void *arg) {
 }
 static void restart_stream(void) {
     paused = 1;
-    for (int i = 0; i < nslots; i++) { libusb_cancel_transfer(slots[i].frame); libusb_cancel_transfer(slots[i].zlp); }
+    for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_cancel_transfer(slots[i].frame[k]); libusb_cancel_transfer(slots[i].zlp); }
     for (int i = 0; i < 50 && inflight > 0; i++) usleep(20000);
     libusb_clear_halt(h, EP_OUT);
     paused = 0;
@@ -413,6 +422,13 @@ static inline unsigned put_run(uint16_t *o, unsigned n, uint16_t px, unsigned le
     }
     return n;
 }
+// The vendor always ends the stream on a literal pixel (count = run - 2, then one more literal).
+static inline unsigned put_run_end(uint16_t *o, unsigned n, uint16_t px, unsigned len) {
+    if (len < 2) return put_run(o, n, px, len);
+    n = put_run(o, n, px, len - 1);
+    o[n++] = px | 0x8000;
+    return n;
+}
 static unsigned finish_stream(uint16_t *o, unsigned n) {
     while (n % 4) o[n++] = 0x8080;                     // pad to 8 bytes
     uint64_t *q = (uint64_t *)o;
@@ -423,8 +439,7 @@ static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
     static uint16_t line[1920 + 8];
     uint16_t *o = (uint16_t *)dst;
     unsigned n = 0, run = 0;
-    uint16_t first = 0, mask = match_mask[level];
-    uint64_t mask4 = mask * 0x0001000100010001ull;
+    uint16_t first = 0, prev = 0, mask = match_mask[level];
     for (unsigned y = 0; y < H; y++) {
         const uint8_t *s = src + y * stride;
         unsigned x = 0;
@@ -446,17 +461,18 @@ static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
                 uint64_t first4 = first * 0x0001000100010001ull;
                 while (x + 4 <= W) {                    // fast path through long runs
                     uint64_t four; memcpy(&four, line + x, 8);
-                    if ((four ^ first4) & mask4) break;
-                    run += 4; x += 4;
+                    if (four != first4) break;          // exact only: near matches go through the gravity check below
+                    run += 4; x += 4; prev = first;
                 }
                 if (x >= W) break;
-                if (!((line[x] ^ first) & mask)) { run++; x++; continue; }
+                // gravity: a pixel that matches only under the mask but equals the pixel before it exactly is a new flat colour
+                if (!((line[x] ^ first) & mask) && !(line[x] != first && line[x] == prev)) { prev = line[x]; run++; x++; continue; }
                 n = put_run(o, n, first, run);
             }
-            first = line[x++]; run = 1;
+            first = line[x++]; run = 1; prev = first;
         }
     }
-    if (run) n = put_run(o, n, first, run);
+    if (run) n = put_run_end(o, n, first, run);
     unsigned size = finish_stream(o, n);
     if (size > SIZE_HIGH && level < 3) level++;
     else if (size < SIZE_LOW && level > 0) level--;
@@ -472,6 +488,11 @@ static inline unsigned put_run24(uint8_t *o, unsigned n, uint32_t px, unsigned l
     }
     return n;
 }
+static inline unsigned put_run24_end(uint8_t *o, unsigned n, uint32_t px, unsigned len) {
+    if (len < 2) return put_run24(o, n, px, len);
+    n = put_run24(o, n, px, len - 1);
+    return put_run24(o, n, px, 1);
+}
 static unsigned finish_stream24(uint8_t *o, unsigned n) {
     while (n % 8) o[n++] = 0x80;
     uint64_t *q = (uint64_t *)o;
@@ -484,9 +505,8 @@ static int tol_bits = 2;
 static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
     static uint32_t line[1920 + 8];
     unsigned n = 0, run = 0;
-    uint32_t first = 0;
+    uint32_t first = 0, prev = 0;
     uint32_t ch = (0xffu << tol_bits) & 0xff, M = ch | ch << 8 | ch << 16;
-    uint64_t M2 = ((uint64_t)M << 32) | M;
     for (unsigned y = 0; y < H; y++) {
         const uint8_t *s = src + y * stride;
         unsigned x = 0;
@@ -503,17 +523,17 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
                 uint64_t first2 = ((uint64_t)first << 32) | first;
                 while (x + 2 <= W) {
                     uint64_t two; memcpy(&two, line + x, 8);
-                    if ((two ^ first2) & M2) break;
-                    run += 2; x += 2;
+                    if (two != first2) break;
+                    run += 2; x += 2; prev = first;
                 }
                 if (x >= W) break;
-                if (!((line[x] ^ first) & M)) { run++; x++; continue; }
+                if (!((line[x] ^ first) & M) && !(line[x] != first && line[x] == prev)) { prev = line[x]; run++; x++; continue; }
                 n = put_run24(dst, n, first, run);
             }
-            first = line[x++]; run = 1;
+            first = line[x++]; run = 1; prev = first;
         }
     }
-    if (run) n = put_run24(dst, n, first, run);
+    if (run) n = put_run24_end(dst, n, first, run);
     return finish_stream24(dst, n);
 }
 
@@ -591,12 +611,12 @@ void fl_stop(void) {
     running = 0;
     if (st_slots) {
         paused = 1;
-        for (int i = 0; i < nslots; i++) { libusb_cancel_transfer(slots[i].frame); libusb_cancel_transfer(slots[i].zlp); }
+        for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_cancel_transfer(slots[i].frame[k]); libusb_cancel_transfer(slots[i].zlp); }
         for (int i = 0; i < 100 && inflight > 0; i++) usleep(10000);
     }
     if (st_thread) { pthread_join(events_thread, NULL); st_thread = 0; }
     if (st_slots) {
-        if (inflight <= 0) for (int i = 0; i < nslots; i++) { libusb_free_transfer(slots[i].frame); libusb_free_transfer(slots[i].zlp); }
+        if (inflight <= 0) for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_free_transfer(slots[i].frame[k]); libusb_free_transfer(slots[i].zlp); }
         st_slots = 0;
     }
     if (st_h && !dev_gone) { io_err = 0; fl_upd(R_RST, 1u << 15, 1u << 15); }   // blank the output
@@ -641,8 +661,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (mode_calc(&m, &modepll)) FAIL("cannot reach the %s pixel clock", want);
     for (int i = 0; i < NBUF; i++) {                      // start with black frames
         bufs[i] = calloc(1, (size_t)W * H * 3 + 16);
-        buflen[i] = comp24 ? finish_stream24(bufs[i], put_run24(bufs[i], 0, 0, W * H))
-                  : compressed ? finish_stream((uint16_t *)bufs[i], put_run((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
+        buflen[i] = comp24 ? finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H))
+                  : compressed ? finish_stream((uint16_t *)bufs[i], put_run_end((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
     }
     last_size = buflen[0];
 
@@ -690,10 +710,9 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
 
     libusb_clear_halt(h, EP_OUT);
     for (int i = 0; i < nslots; i++) {
-        slots[i].frame = libusb_alloc_transfer(0);
+        for (int k = 0; k < MAXCH; k++) slots[i].frame[k] = libusb_alloc_transfer(0);
         slots[i].zlp = libusb_alloc_transfer(0);
         libusb_fill_bulk_transfer(slots[i].zlp, h, EP_OUT, (unsigned char *)"", 0, zlp_cb, &slots[i], 10000);
-        slots[i].frame->callback = frame_cb;
     }
     st_slots = 1;
     running = 1;
@@ -702,10 +721,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     for (int i = 0; i < nslots; i++) {
         slots[i].parked = i >= active_slots;
         if (slots[i].parked) continue;
-        slots[i].buf = acquire_latest();
-        libusb_fill_bulk_transfer(slots[i].frame, h, EP_OUT, bufs[slots[i].buf], buflen[slots[i].buf], frame_cb, &slots[i], 10000);
-        if (libusb_submit_transfer(slots[i].frame) || libusb_submit_transfer(slots[i].zlp)) { stream_errors++; release_buf(slots[i].buf); }
-        else __sync_fetch_and_add(&inflight, 1);
+        submit_pair(&slots[i]);
     }
     usleep(300000);
 
