@@ -371,7 +371,8 @@ static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
         comp_seq = my_seq + 1; sl->t_sub = 0;
         if (prev && now - prev > 25000000ull && frames_done > 120 && now > settle_until) {
             late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured, now, my_seq };
-            late_n++; late_events++;
+            late_n++;
+            if ((now - prev) / 1e6 > (active_slots - 1) * 16.667) late_events++;      // only a gap the queued frames cannot cover is a real stall
         }
         prev = now;
     }
@@ -1032,10 +1033,12 @@ static void report_late(void) {              // runs on the engine thread: print
     for (; late_printed < late_n; late_printed++) {
         struct late_rec r = late_ring[late_printed % 32];
         if (comp_seq < r.seq + 8 && nowns - r.at < 500000000ull) break;      // wait until the frames after it are in the trace
-        int full = r.inflight >= r.active;
-        if (full) late_bus++; else late_host++;
-        printf("late frame: %.0f ms gap, %d of %d frames queued -> %s; %lu new captures since the last one; frame %u KB (bus-side %lu, host-side %lu so far)\n",
-               r.gap_ms, r.inflight, r.active, full ? "queue was full: the USB link or chip was slow" : "queue had run dry: our side (thread or capture) was late",
+        // The chip scans out one frame per 16.7 ms. With N frames queued it can bridge a completion gap of about (N-1) frames;
+        // a longer gap is a real stall (the chip had nothing to show), a shorter one is only a late completion report.
+        int real = r.gap_ms > (r.active - 1) * 16.667f;
+        if (real) late_bus++; else late_host++;
+        printf("late frame: %.0f ms gap, %d of %d frames queued -> %s; %lu new captures since the last one; frame %u KB (real stalls %lu, report-only %lu so far)\n",
+               r.gap_ms, r.inflight, r.active, real ? "REAL STALL: longer than the queued frames can cover" : "report only: the chip still had queued frames",
                r.cap - late_last_cap, r.kb, late_bus, late_host);
         late_last_cap = r.cap;
         int near = 0; unsigned from = chip_n > 64 ? chip_n - 64 : 0; uint8_t b = 0;
