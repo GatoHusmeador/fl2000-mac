@@ -256,7 +256,7 @@ void fl_encode_stats(double *avg_ms, double *max_ms, unsigned long *frames) {
 static int nslots = 6, buf_mode = 1, buf_level = 2;
 static volatile int active_slots = 6;
 static volatile unsigned long late_events;
-struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long cap; uint64_t at; };
+struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long cap; uint64_t at; unsigned long seq; };
 static struct late_rec late_ring[32];
 static volatile unsigned long late_n; static unsigned long late_printed, late_last_cap, late_bus, late_host;
 static unsigned long adapt_seen; static uint64_t adapt_calm;
@@ -285,7 +285,7 @@ static volatile int inflight = 0;
 static int stall_events = 0;
 
 #define MAXCH 16
-struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; };
+struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; volatile uint64_t t_sub; };
 static int nch = 1;                                       // frame chunks per transfer (1 = whole frame in one transfer)
 void fl_set_chunks(int n) { nch = n < 1 ? 1 : n > MAXCH ? MAXCH : n; }
 static struct slot slots[SLOTS];
@@ -300,6 +300,7 @@ static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mu
 #define EP_INT 0x83
 struct chip_ev { uint64_t at; uint8_t byte; };
 static struct chip_ev chip_ring[64];
+static uint32_t diag_801c = 0;
 static volatile unsigned chip_n = 0, chip_printed = 0;
 static unsigned long chip_total = 0;
 static struct libusb_transfer *intr_xfer; static uint8_t intr_buf[8]; static volatile int intr_pending = 0, intr_claimed = 0;
@@ -327,6 +328,15 @@ static void chip_events_stop(void) {
     if (intr_xfer && !intr_pending) { libusb_free_transfer(intr_xfer); intr_xfer = NULL; }
     if (intr_claimed) { libusb_release_interface(h, 2); intr_claimed = 0; }
 }
+// Completion trace: when each frame was submitted and finished, so each late frame can be shown with the frames around
+// it (a short gap right after means the completion was only reported late; no catch-up means a real stall).
+struct trace_rec { uint64_t sub, done; unsigned kb; int inflight; };
+static struct trace_rec trace_ring[1024];
+static volatile unsigned long comp_seq = 0;
+static int depth_fixed = 0, chipdiag = 0, starve_test = 0;
+void fl_set_depth(int n) { depth_fixed = n < 2 ? 0 : n > 6 ? 6 : n; }
+void fl_set_chipdiag(int on) { chipdiag = on; }
+void fl_set_starve(int on) { starve_test = on; }
 static void note_status(enum libusb_transfer_status s) {
     if (s == LIBUSB_TRANSFER_NO_DEVICE) dev_gone = 1;
     if (s != LIBUSB_TRANSFER_COMPLETED && s != LIBUSB_TRANSFER_CANCELLED) stream_errors++;
@@ -334,6 +344,7 @@ static void note_status(enum libusb_transfer_status s) {
 static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void submit_pair(struct slot *sl) {
     sl->buf = acquire_latest();
+    sl->t_sub = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     unsigned len = buflen[sl->buf], off = 0, per = nch > 1 ? (((len / nch) + 1023) & ~1023u) : len;
     int r = 0;
     for (int k = 0; k < nch && off < len && !r; k++) {
@@ -355,8 +366,11 @@ static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
         static uint64_t prev; static int trace = -1;
         if (trace < 0) trace = getenv("FL_TRACE") != NULL;
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);     // a frame arriving late (60 Hz = 16.7 ms) is a flash
+        unsigned long my_seq = comp_seq;
+        trace_ring[my_seq % 1024] = (struct trace_rec){ sl->t_sub, now, buflen[sl->buf] / 1024, (int)inflight };
+        comp_seq = my_seq + 1; sl->t_sub = 0;
         if (prev && now - prev > 25000000ull && frames_done > 120 && now > settle_until) {
-            late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured, now };
+            late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured, now, my_seq };
             late_n++; late_events++;
         }
         prev = now;
@@ -774,8 +788,9 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     memset(users, 0, sizeof users);
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
-    nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
+    nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = depth_fixed ? depth_fixed : 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     if (getenv("FL_TOL")) tol_bits = atoi(getenv("FL_TOL"));
+    if (depth_fixed) printf("fixed queue depth: %d frames in flight\n", depth_fixed);
     bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER; init_dither();
     level = 0;
     row_dither = getenv("FL_DITHER") != NULL;      // off by default: it doubled stalls in testing
@@ -851,6 +866,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     st_slots = 1;
     running = 1;
     chip_events_start();
+    if (chipdiag && intr_claimed) { diag_801c = fl_rd(0x801C); printf("chip status 0x8000 = 0x%08x, 0x801C = 0x%08x (at start)\n", fl_rd(0x8000), diag_801c); fflush(stdout); }
     if (pthread_create(&events_thread, NULL, events, NULL)) FAIL("cannot start the USB thread");
     st_thread = 1;
     for (int i = 0; i < nslots; i++) {
@@ -1012,8 +1028,10 @@ static void set_level(int n) {
 }
 static void report_late(void) {              // runs on the engine thread: printing from the USB thread could delay it
     if (late_n - late_printed > 32) late_printed = late_n - 32;
+    uint64_t nowns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (; late_printed < late_n; late_printed++) {
         struct late_rec r = late_ring[late_printed % 32];
+        if (comp_seq < r.seq + 8 && nowns - r.at < 500000000ull) break;      // wait until the frames after it are in the trace
         int full = r.inflight >= r.active;
         if (full) late_bus++; else late_host++;
         printf("late frame: %.0f ms gap, %d of %d frames queued -> %s; %lu new captures since the last one; frame %u KB (bus-side %lu, host-side %lu so far)\n",
@@ -1023,18 +1041,94 @@ static void report_late(void) {              // runs on the engine thread: print
         int near = 0; unsigned from = chip_n > 64 ? chip_n - 64 : 0; uint8_t b = 0;
         for (unsigned k = from; k < chip_n; k++) { struct chip_ev e = chip_ring[k % 64]; if ((e.at > r.at ? e.at - r.at : r.at - e.at) < 300000000ull) { near++; b = e.byte; } }
         if (intr_claimed) printf("  chip report within 300 ms: %s", near ? "yes" : "none"), near ? printf(" (%d, last byte 0x%02x)\n", near, b) : printf("\n");
+        {   // the frames around it: offset:gap since the previous completion / time the transfer took, in ms
+            char tb[700]; int n = snprintf(tb, sizeof tb, "  trace gap/transfer ms:");
+            for (long o = -6; o <= 8; o++) {
+                long s = (long)r.seq + o;
+                if (s < 1 || (unsigned long)s >= comp_seq || comp_seq - (unsigned long)s >= 1000) continue;
+                struct trace_rec *a = &trace_ring[s % 1024], *p = &trace_ring[(s - 1) % 1024];
+                n += snprintf(tb + n, sizeof tb - n, " %+ld:%.1f/%.1f", o, (a->done - p->done) / 1e6, (a->done - a->sub) / 1e6);
+            }
+            printf("%s\n", tb);
+        }
         fflush(stdout);
     }
     for (; chip_printed < chip_n; chip_printed++) { struct chip_ev e = chip_ring[chip_printed % 64]; printf("chip event: byte 0x%02x (%lu so far)\n", e.byte, chip_total); }
     fflush(stdout);
 }
+// ---- chip diagnostics (FL_CHIPDIAG / FL_STARVE): do the chip's own reports ever show up, and what do its status registers say?
+static unsigned diag_seen = 0, diag_ticks = 0;
+static void starve_once(void) {
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    printf("starve test: stopping new frames\n"); fflush(stdout);
+    paused = 1;
+    for (int i = 0; i < 100 && inflight > 0; i++) usleep(5000);
+    uint64_t drained = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    usleep(150000);
+    uint64_t idle = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    paused = 0;
+    for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
+    printf("starve test: the queue drained in %.0f ms, then the link sat idle for %.0f ms; resumed\n", (drained - t0) / 1e6, (idle - drained) / 1e6);
+    fflush(stdout);
+}
+// Which display events happen when it flickers? Log changes to the display layout, the display the Dock is on and any
+// full-screen window (the logs otherwise say nothing about the Dock or a video going full screen).
+static char ev_sig[600];
+static void events_poll(void) {
+    uint32_t ids[8], cnt = 0; CGGetActiveDisplayList(8, ids, &cnt);
+    char sig[600]; int n = 0; sig[0] = 0;
+    CGRect bd[8];
+    for (uint32_t i = 0; i < cnt; i++) {
+        bd[i] = CGDisplayBounds(ids[i]);
+        n += snprintf(sig + n, sizeof sig - n, "display %u %.0fx%.0f at %.0f,%.0f%s%s; ", ids[i], bd[i].size.width, bd[i].size.height, bd[i].origin.x, bd[i].origin.y,
+                      CGDisplayIsMain(ids[i]) ? " (main)" : "", CGDisplayIsInMirrorSet(ids[i]) ? " (mirrored)" : "");
+    }
+    CFArrayRef wl = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    for (CFIndex i = 0; wl && i < CFArrayGetCount(wl) && n < 520; i++) {
+        NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wl, i);
+        CGRect r; if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
+        NSString *owner = w[(id)kCGWindowOwnerName]; int layer = [w[(id)kCGWindowLayer] intValue];
+        for (uint32_t k = 0; k < cnt; k++) {
+            if (layer == 0 && CGRectEqualToRect(r, bd[k]) && ![owner isEqualToString:@"Window Server"])
+                n += snprintf(sig + n, sizeof sig - n, "full-screen window of %s on display %u; ", owner.UTF8String, ids[k]);
+            if ([owner isEqualToString:@"Dock"] && layer > 0 && r.size.width > 100 && r.size.width < bd[k].size.width && r.size.height < 200 && CGRectContainsPoint(bd[k], CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r))))
+                n += snprintf(sig + n, sizeof sig - n, "Dock on display %u; ", ids[k]);
+        }
+    }
+    if (wl) CFRelease(wl);
+    if (strcmp(sig, ev_sig)) { snprintf(ev_sig, sizeof ev_sig, "%s", sig); printf("screen event: %s\n", sig); fflush(stdout); }
+}
+static void diag_poll(void) {
+    if (!chipdiag && !starve_test) return;
+    events_poll();
+    diag_ticks++;
+    if (chipdiag && intr_claimed && !io_err) {
+        uint32_t v = fl_rd(0x801C);
+        if (v != diag_801c) { printf("chip 0x801C changed: 0x%08x -> 0x%08x\n", diag_801c, v); diag_801c = v; fflush(stdout); }
+        if (chip_n != diag_seen) { diag_seen = chip_n; printf("chip status 0x8000 after an event = 0x%08x\n", fl_rd(0x8000)); fflush(stdout); }
+    }
+    if (starve_test && diag_ticks >= 40 && (diag_ticks - 40) % 80 == 0 && running && !paused) starve_once();
+}
+// A stall: save the frame that was stuck, so it can be looked at or replayed.
+static void dump_stalled(int n) {
+    if (!compressed || n > 8) return;
+    struct slot *oldest = NULL; int infl = 0;
+    for (int i = 0; i < nslots; i++) if (slots[i].t_sub) { infl++; if (!oldest || slots[i].t_sub < oldest->t_sub) oldest = &slots[i]; }
+    if (!oldest) { printf("  stalled frame: none in flight\n"); return; }
+    unsigned len = buflen[oldest->buf]; uint64_t age = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - oldest->t_sub;
+    NSString *p = [NSString stringWithFormat:@"%@/Library/Logs/FL2000-stall-%d.bin", NSHomeDirectory(), n];
+    FILE *f = fopen(p.UTF8String, "wb");
+    if (f) { fwrite(bufs[oldest->buf], 1, len, f); fclose(f); }
+    printf("  stalled frame: %d in flight, oldest %u KB stuck for %.0f ms, saved to %s\n", infl, len / 1024, age / 1e6, f ? p.UTF8String : "(could not write)");
+}
 static void adapt_buffering(void) {
     report_late();
+    diag_poll();
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (late_events != adapt_seen) {
         adapt_seen = late_events; adapt_calm = now;
-        if (buf_mode == 2 && buf_level < 2) { set_level(buf_level + 1); printf("late frame: buffering deepened to %d frames\n", 4 + buf_level); fflush(stdout); }
-    } else if (buf_mode == 2 && buf_level > 0 && now - adapt_calm > 90000000000ull) {
+        if (buf_mode == 2 && !depth_fixed && buf_level < 2) { set_level(buf_level + 1); printf("late frame: buffering deepened to %d frames\n", 4 + buf_level); fflush(stdout); }
+    } else if (buf_mode == 2 && !depth_fixed && buf_level > 0 && now - adapt_calm > 90000000000ull) {
         adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %d frames\n", 4 + buf_level); fflush(stdout);
     }
     for (int i = 0; i < active_slots; i++)                          // wake any spare slot that is now needed
@@ -1065,7 +1159,7 @@ int fl_tick(void) {
     }
     tk_stalled++;
     if (tk_stalled >= 2 && (tk_stalled - 2) % 4 == 0 && tk_attempts < 8) {
-        if (!tk_attempts) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); }
+        if (!tk_attempts) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); }
         tk_attempts++;
         io_err = 0;
         fl_upd(R_PXCLK, 1u << 12, 1u << 12);     // clear the line-buffer flags

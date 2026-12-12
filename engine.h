@@ -20,6 +20,12 @@ void fl_set_buffering(int deep);
 // Mode names are "480p"-style strings; pass "auto" to start at the default (1080p).
 // fl_tick() returns -3 when the user picked another resolution in macOS Displays settings;
 // restart with fl_requested_mode().
+// Experiments: fixed number of frames in flight (2-6, 0 = normal), chip status register logging, and a deliberate
+// 150 ms starvation of the chip every 20 s to see whether it reports it. Take effect at the next fl_start().
+void fl_set_depth(int n);
+void fl_set_chipdiag(int on);
+void fl_set_starve(int on);
+
 // 1 = convert the raw formats (24-bit, 16-bit dithered) on the GPU. Takes effect at the next fl_start().
 void fl_set_gpu(int on);
 

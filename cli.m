@@ -23,6 +23,9 @@ int main(int argc, char **argv) {
             fl_set_buffering(getenv("FL_ADAPT") ? 2 : getenv("FL_DEEP") != NULL);
             if (getenv("FL_CHUNKS")) fl_set_chunks(atoi(getenv("FL_CHUNKS")));
             fl_set_gpu(getenv("FL_GPU") != NULL);
+            fl_set_depth(getenv("FL_DEPTH") ? atoi(getenv("FL_DEPTH")) : 0);
+            fl_set_chipdiag(getenv("FL_CHIPDIAG") != NULL);
+            fl_set_starve(getenv("FL_STARVE") != NULL);
             enum fl_format fmt = getenv("FL_C24") ? FL_COMPRESSED24 : getenv("FL_RGB888") ? FL_RGB888 : getenv("FL_RGB565") ? FL_RGB565_DITHER : FL_COMPRESSED;
             if (fl_start(mode, fmt, err, sizeof err)) {
                 fprintf(stderr, "failed: %s\n", err);
