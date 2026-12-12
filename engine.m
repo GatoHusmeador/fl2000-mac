@@ -346,6 +346,8 @@ struct ev_rec { uint64_t enter, ret; int cbs; unsigned submit_us; };
 static struct ev_rec ev_ring[256]; static volatile unsigned ev_n;
 static volatile int ev_cbs; static volatile uint64_t ev_submit_max; static volatile unsigned long off_thread_cbs;
 static int libusb_rt = 0;
+static volatile unsigned long jit20;           // completion gaps over 20 ms (late-ish, even if not a flicker)
+void fl_jitter_stats(unsigned long *over20) { if (over20) *over20 = jit20; jit20 = 0; }
 void fl_set_libusb_rt(int on) { libusb_rt = on; }
 static int depth_fixed = 0, chipdiag = 0, starve_test = 0;
 void fl_set_depth(int n) { depth_fixed = n < 2 ? 0 : n > 6 ? 6 : n; }
@@ -386,6 +388,7 @@ static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
         comp_seq = my_seq + 1; sl->t_sub = 0;
         if (pthread_equal(pthread_self(), events_thread)) ev_cbs++; else off_thread_cbs++;
         if (sl->fresh && buf_t[sl->buf] && now > buf_t[sl->buf]) { uint64_t l = now - buf_t[sl->buf]; lat_sum += l; lat_n++; if (l > lat_max) lat_max = l; }
+        if (prev && now - prev > 20000000ull && frames_done > 120 && now > settle_until) jit20++;
         if (prev && now - prev > 25000000ull && frames_done > 120 && now > settle_until) {
             late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured, now, my_seq };
             late_n++;
@@ -1186,8 +1189,9 @@ static void periodic_summary(void) {      // one line every 5 minutes: how often
     if (!summary_at) { summary_at = now; return; }
     if (now - summary_at < 300000000000ull) return;
     double lavg, lmax; unsigned long ln; fl_latency_stats(&lavg, &lmax, &ln);
-    printf("5-minute summary: %lu real stalls, %lu report-only late frames; depth %d; display delay capture->sent avg %.0f ms, worst %.0f ms (+~17 ms scan-out)\n",
-           late_bus - summary_real, late_host - summary_rep, active_slots, lavg, lmax);
+    unsigned long j20; fl_jitter_stats(&j20);
+    printf("5-minute summary: %lu real stalls, %lu report-only late frames, %lu completion gaps over 20 ms; depth %d; display delay capture->sent avg %.0f ms, worst %.0f ms (+~17 ms scan-out)\n",
+           late_bus - summary_real, late_host - summary_rep, j20, active_slots, lavg, lmax);
     summary_real = late_bus; summary_rep = late_host; summary_at = now; fflush(stdout);
 }
 static void adapt_buffering(void) {

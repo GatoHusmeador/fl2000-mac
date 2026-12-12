@@ -48,7 +48,8 @@ int main(int argc, char **argv) {
                     printf("  process CPU %.0f ms in 5 s (%.1f%% of one core), %.2f ms per converted frame\n", cpu_ms, cpu_ms / 50.0, ef ? cpu_ms / ef : 0.0);
                     printf("  t=%3ds  sent %lu/s  frame %u KB  | USB errors %lu, stalls %d | convert/encode: %lu frames, avg %.2f ms, worst %.2f ms\n", (tick + 1) / 4, (sent - lastsent) / 5, fl_frame_size() / 1024, errs, stalls, ef, eavg, emax);
                     double lavg, lmax; unsigned long ln; fl_latency_stats(&lavg, &lmax, &ln);
-                    printf("  latency capture->sent: avg %.1f ms, worst %.1f ms over %lu new frames (add ~17 ms scan-out)\n", lavg, lmax, ln);
+                    unsigned long j20; fl_jitter_stats(&j20);
+                    printf("  latency capture->sent: avg %.1f ms, worst %.1f ms over %lu new frames (add ~17 ms scan-out); completion gaps over 20 ms: %lu\n", lavg, lmax, ln, j20);
                     fflush(stdout);
                     lastsent = sent;
                 }

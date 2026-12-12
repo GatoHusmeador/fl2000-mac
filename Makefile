@@ -5,7 +5,7 @@ LIBS = -L$(BREW)/lib -lusb-1.0
 FW = -framework Foundation -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework Metal
 APP = FL2000Display.app
 
-all: usbdisplay $(APP) tools/probe tools/i2c_id tools/nightshade_status tools/movewin
+all: usbdisplay $(APP) tools/probe tools/i2c_id tools/nightshade_status tools/movewin tools/gpustress
 
 engine.o: engine.m engine.h
 	clang -c -fobjc-arc -O2 -Wall $(INC) engine.m -o $@
@@ -29,6 +29,9 @@ tools/probe: tools/probe.c
 
 tools/i2c_id: tools/i2c_id.c
 	clang -O2 -Wall $(INC) $< $(LIBS) -o $@
+
+tools/gpustress: tools/gpustress.m
+	clang -fobjc-arc -O2 $< -framework Metal -framework Foundation -o $@
 
 tools/movewin: tools/movewin.m
 	clang -fobjc-arc -O2 $< -framework Cocoa -o $@
