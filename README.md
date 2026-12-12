@@ -1,4 +1,4 @@
-# fl2000-mac (alpha)
+# fl2000-mac (beta)
 
 A user-space macOS driver and menu-bar app for **Fresco Logic FL2000** USB 3.0 → HDMI adapters (`1d5c:2000`,
 ITE IT66121 HDMI transmitter), written because the vendor's Mac driver is Intel-only kexts and does not run on
@@ -8,8 +8,8 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Status: alpha.** Proven on exactly one adapter and one Mac. It works well day to day on the author's desk, but
-> expect rough edges. Use at your own risk: it writes registers on the adapter.
+> **Status: beta.** Proven on one adapter and one Mac, but now stable in day-to-day use (24-bit, no flicker on a
+> good USB path). Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
 ## Build and install
 
