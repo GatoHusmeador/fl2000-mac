@@ -256,7 +256,7 @@ void fl_encode_stats(double *avg_ms, double *max_ms, unsigned long *frames) {
 static int nslots = 6, buf_mode = 1, buf_level = 2;
 static volatile int active_slots = 6;
 static volatile unsigned long late_events;
-struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long cap; };
+struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long cap; uint64_t at; };
 static struct late_rec late_ring[32];
 static volatile unsigned long late_n; static unsigned long late_printed, late_last_cap, late_bus, late_host;
 static unsigned long adapt_seen; static uint64_t adapt_calm;
@@ -294,6 +294,39 @@ static pthread_t events_thread;
 static int acquire_latest(void) { pthread_mutex_lock(&mu); int b = latest; users[b]++; pthread_mutex_unlock(&mu); return b; }
 static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mutex_unlock(&mu); }
 
+// The chip reports events on a 1-byte interrupt endpoint (0x83 on interface 2); the Windows driver treats one of them as a
+// "frame error". Read it and log it so each late frame can be matched with what the chip itself says. Optional: no
+// interface 2 just means no chip reports.
+#define EP_INT 0x83
+struct chip_ev { uint64_t at; uint8_t byte; };
+static struct chip_ev chip_ring[64];
+static volatile unsigned chip_n = 0, chip_printed = 0;
+static unsigned long chip_total = 0;
+static struct libusb_transfer *intr_xfer; static uint8_t intr_buf[8]; static volatile int intr_pending = 0, intr_claimed = 0;
+static void LIBUSB_CALL intr_cb(struct libusb_transfer *t) {
+    intr_pending = 0;
+    if (t->status == LIBUSB_TRANSFER_COMPLETED && t->actual_length > 0) {
+        chip_ring[chip_n % 64] = (struct chip_ev){ clock_gettime_nsec_np(CLOCK_UPTIME_RAW), intr_buf[0] };
+        chip_n++; chip_total++;
+    }
+    if (running && !dev_gone && (t->status == LIBUSB_TRANSFER_COMPLETED || t->status == LIBUSB_TRANSFER_TIMED_OUT)) {
+        if (libusb_submit_transfer(t) == 0) intr_pending = 1;
+    }
+}
+static void chip_events_start(void) {
+    intr_claimed = libusb_claim_interface(h, 2) == 0;
+    if (!intr_claimed) { printf("chip event reports unavailable (cannot claim interface 2)\n"); fflush(stdout); return; }
+    intr_xfer = libusb_alloc_transfer(0);
+    libusb_fill_interrupt_transfer(intr_xfer, h, EP_INT, intr_buf, 1, intr_cb, NULL, 0);
+    if (libusb_submit_transfer(intr_xfer) == 0) { intr_pending = 1; printf("listening for chip event reports (interface 2, endpoint 0x83)\n"); }
+    else printf("chip event reports unavailable (cannot read endpoint 0x83)\n");
+    fflush(stdout);
+}
+static void chip_events_stop(void) {
+    if (intr_pending && intr_xfer) { libusb_cancel_transfer(intr_xfer); for (int i = 0; i < 50 && intr_pending; i++) libusb_handle_events_timeout(ctx, &(struct timeval){0, 20000}); }
+    if (intr_xfer && !intr_pending) { libusb_free_transfer(intr_xfer); intr_xfer = NULL; }
+    if (intr_claimed) { libusb_release_interface(h, 2); intr_claimed = 0; }
+}
 static void note_status(enum libusb_transfer_status s) {
     if (s == LIBUSB_TRANSFER_NO_DEVICE) dev_gone = 1;
     if (s != LIBUSB_TRANSFER_COMPLETED && s != LIBUSB_TRANSFER_CANCELLED) stream_errors++;
@@ -323,7 +356,7 @@ static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
         if (trace < 0) trace = getenv("FL_TRACE") != NULL;
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);     // a frame arriving late (60 Hz = 16.7 ms) is a flash
         if (prev && now - prev > 25000000ull && frames_done > 120 && now > settle_until) {
-            late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured };
+            late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured, now };
             late_n++; late_events++;
         }
         prev = now;
@@ -709,6 +742,7 @@ void fl_stop(void) {
         if (inflight <= 0) for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_free_transfer(slots[i].frame[k]); libusb_free_transfer(slots[i].zlp); }
         st_slots = 0;
     }
+    chip_events_stop();
     if (st_h && !dev_gone) { io_err = 0; fl_upd(R_RST, 1u << 15, 1u << 15); }   // blank the output
     if (st_claimed) { libusb_release_interface(h, 0); st_claimed = 0; }
     if (st_h) { libusb_close(h); h = NULL; st_h = 0; }
@@ -772,6 +806,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     st_h = 1;
     if (libusb_claim_interface(h, 0) || libusb_set_interface_alt_setting(h, 0, 1)) FAIL("cannot claim the adapter (another copy running?)");
     st_claimed = 1;
+    chip_n = chip_printed = 0; chip_total = 0;
     hide_drive();
 
     fl_upd(R_RST, 1u << 15, 1u << 15); usleep(10000);
@@ -815,6 +850,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
     st_slots = 1;
     running = 1;
+    chip_events_start();
     if (pthread_create(&events_thread, NULL, events, NULL)) FAIL("cannot start the USB thread");
     st_thread = 1;
     for (int i = 0; i < nslots; i++) {
@@ -983,8 +1019,14 @@ static void report_late(void) {              // runs on the engine thread: print
         printf("late frame: %.0f ms gap, %d of %d frames queued -> %s; %lu new captures since the last one; frame %u KB (bus-side %lu, host-side %lu so far)\n",
                r.gap_ms, r.inflight, r.active, full ? "queue was full: the USB link or chip was slow" : "queue had run dry: our side (thread or capture) was late",
                r.cap - late_last_cap, r.kb, late_bus, late_host);
-        late_last_cap = r.cap; fflush(stdout);
+        late_last_cap = r.cap;
+        int near = 0; unsigned from = chip_n > 64 ? chip_n - 64 : 0; uint8_t b = 0;
+        for (unsigned k = from; k < chip_n; k++) { struct chip_ev e = chip_ring[k % 64]; if ((e.at > r.at ? e.at - r.at : r.at - e.at) < 300000000ull) { near++; b = e.byte; } }
+        if (intr_claimed) printf("  chip report within 300 ms: %s", near ? "yes" : "none"), near ? printf(" (%d, last byte 0x%02x)\n", near, b) : printf("\n");
+        fflush(stdout);
     }
+    for (; chip_printed < chip_n; chip_printed++) { struct chip_ev e = chip_ring[chip_printed % 64]; printf("chip event: byte 0x%02x (%lu so far)\n", e.byte, chip_total); }
+    fflush(stdout);
 }
 static void adapt_buffering(void) {
     report_late();
