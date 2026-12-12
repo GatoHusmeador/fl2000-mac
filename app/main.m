@@ -209,7 +209,7 @@ static NSArray *kModes, *kColourTitles;
     self.state = StStarting; [self refreshUI];
     char err[256] = "";
     NSInteger c = [self colour];
-    fl_set_buffering([self.d objectForKey:@"deepbuf"] ? [self.d boolForKey:@"deepbuf"] : YES);   // deep by default: a late frame shows as a flash
+    fl_set_buffering([self.d objectForKey:@"deepbuf"] ? (int)[self.d boolForKey:@"deepbuf"] : 2);   // default: adaptive
     int rc = fl_start([[self mode] UTF8String], (enum fl_format)c, err, sizeof err);
     if (rc) {
         printf("start failed: %s\n", err);

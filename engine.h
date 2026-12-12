@@ -13,8 +13,8 @@ int fl_present(void);
 enum fl_format { FL_COMPRESSED = 0, FL_RGB565_DITHER, FL_RGB565, FL_RGB888, FL_COMPRESSED24,
                 FL_AUTO };   // FL_AUTO: like the Windows driver, plain 24-bit on a USB 3 link, compressed on USB 2
 
-// More queued frames = fewer flickers when the USB path is busy, but about 30 ms more lag.
-// Takes effect at the next fl_start().
+// 0 = short queue, 1 = deep queue (fewer flickers, about 30 ms more lag), 2 = adaptive: starts at 5 frames, deepens the
+// moment a frame is late and relaxes after 90 quiet seconds. Takes effect at the next fl_start().
 void fl_set_buffering(int deep);
 
 // Mode names are "480p"-style strings; pass "auto" to start at the default (1080p).

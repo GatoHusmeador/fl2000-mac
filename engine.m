@@ -246,19 +246,29 @@ static void set_pll(const struct pll *p) {
 #define NBUF 10
 static unsigned W, H, frame_bytes, bpp = 2;
 static int compressed = 1, comp24 = 0;
-static int nslots = 4, deep_buf = 0;
+// Buffering: 0 = short queue, 1 = deep queue, 2 = adaptive (starts at level 1, deepens on late frames, relaxes when calm).
+// "level" 0..2 means 4..6 transfer slots in flight and a capture queue of 3..5. All 6 slots are always allocated.
+static int nslots = 6, buf_mode = 1, buf_level = 2;
+static volatile int active_slots = 6;
+static volatile unsigned long late_events;
+struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long cap; };
+static struct late_rec late_ring[32];
+static volatile unsigned long late_n; static unsigned long late_printed, late_last_cap, late_bus, late_host;
+static unsigned long adapt_seen; static uint64_t adapt_calm;
+static volatile uint64_t settle_until;                     // late frames during start-up warm-up do not count
 // Colour tint: f.lux, Night Shift and friends set a gamma table on the display. The capture is taken
 // before that is applied, so we read the table's white point and scale the frames ourselves.
 static volatile int tint_on = 0;
 static int tint_poll = 0;
 static const char *cur_mode = "1080p";
+static void adapt_buffering(void);
 static char req_mode[8] = "";
 const char *fl_current_mode(void) { return cur_mode; }
 const char *fl_requested_mode(void) { return req_mode; }
 static volatile uint8_t tint_r = 255, tint_g = 255, tint_b = 255;
 static inline uint8x8_t sc8(uint8x8_t v, uint8x8_t g) { return vrshrn_n_u16(vmull_u8(v, g), 8); }
 static inline uint8x16_t sc16(uint8x16_t v, uint8x8_t g) { return vcombine_u8(sc8(vget_low_u8(v), g), sc8(vget_high_u8(v), g)); }
-void fl_set_buffering(int deep) { deep_buf = deep; }
+void fl_set_buffering(int mode) { buf_mode = mode; }
 static uint8_t *bufs[NBUF];
 static unsigned buflen[NBUF];             // bytes to send for each buffer
 static volatile unsigned last_size = 0;
@@ -269,7 +279,7 @@ static volatile unsigned long frames_done = 0, stream_errors = 0, captured = 0;
 static volatile int inflight = 0;
 static int stall_events = 0;
 
-struct slot { struct libusb_transfer *frame, *zlp; int buf; };
+struct slot { struct libusb_transfer *frame, *zlp; int buf; volatile int parked; };
 static struct slot slots[SLOTS];
 static pthread_t events_thread;
 
@@ -297,17 +307,20 @@ static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
         frames_done++;
         static uint64_t prev; static int trace = -1;
         if (trace < 0) trace = getenv("FL_TRACE") != NULL;
-        if (trace) {                              // report frames that arrived late (60 Hz = 16.7 ms)
-            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            if (prev && now - prev > 25000000ull && frames_done > 120)
-                printf("  late frame: %.0f ms gap, size %u KB, captured so far %lu\n", (now - prev) / 1e6, buflen[sl->buf] / 1024, captured);
-            prev = now;
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);     // a frame arriving late (60 Hz = 16.7 ms) is a flash
+        if (prev && now - prev > 25000000ull && frames_done > 120 && now > settle_until) {
+            late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured };
+            late_n++; late_events++;
         }
+        prev = now;
     }
     else note_status(t->status);
     release_buf(sl->buf);
     __sync_fetch_and_sub(&inflight, 1);
-    if (running && !paused && !dev_gone && t->status == LIBUSB_TRANSFER_COMPLETED) submit_pair(sl);
+    if (running && !paused && !dev_gone && t->status == LIBUSB_TRANSFER_COMPLETED) {
+        if ((int)(sl - slots) < active_slots) submit_pair(sl);
+        else sl->parked = 1;                                        // spare slot: wakes up when the queue is deepened
+    }
 }
 // The chip has no frame buffer: if the next frame is late, the screen flickers. Ask for the same
 // kind of real-time scheduling audio threads use, so busy animation does not delay resubmission.
@@ -332,7 +345,7 @@ static void restart_stream(void) {
     for (int i = 0; i < 50 && inflight > 0; i++) usleep(20000);
     libusb_clear_halt(h, EP_OUT);
     paused = 0;
-    for (int i = 0; i < nslots; i++) submit_pair(&slots[i]);
+    for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
 }
 
 // ---------------- BGRA (macOS) -> wire format: drop alpha, then swap the two dwords of every 8-byte word
@@ -539,6 +552,7 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
 
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
+static SCStreamConfiguration *scfg;
 static SCStream *stream;
 static Cap *cap;
 static int st_ctx, st_h, st_claimed, st_thread, st_slots, st_stream;
@@ -615,7 +629,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     memset(users, 0, sizeof users);
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
-    nslots = deep_buf ? 6 : 4; tint_on = 0;
+    nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     if (getenv("FL_TOL")) tol_bits = atoi(getenv("FL_TOL"));
     bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER; init_dither();
     level = 0;
@@ -686,6 +700,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (pthread_create(&events_thread, NULL, events, NULL)) FAIL("cannot start the USB thread");
     st_thread = 1;
     for (int i = 0; i < nslots; i++) {
+        slots[i].parked = i >= active_slots;
+        if (slots[i].parked) continue;
         slots[i].buf = acquire_latest();
         libusb_fill_bulk_transfer(slots[i].frame, h, EP_OUT, bufs[slots[i].buf], buflen[slots[i].buf], frame_cb, &slots[i], 10000);
         if (libusb_submit_transfer(slots[i].frame) || libusb_submit_transfer(slots[i].zlp)) { stream_errors++; release_buf(slots[i].buf); }
@@ -768,7 +784,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = W; cfg.height = H; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
-    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = deep_buf ? 5 : 3; cfg.showsCursor = YES;
+    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = 3 + buf_level; cfg.showsCursor = YES; scfg = cfg;
     cap = [[Cap alloc] init];
     stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
     NSError *e2 = nil;
@@ -783,6 +799,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (wait_sem(s2, 10)) FAIL("capture did not start");
     if (se) FAIL("capture start failed: %s", se.localizedDescription.UTF8String);
     st_stream = 1;
+    settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 8000000000ull;
+    adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0;
     printf("virtual display %u is live\n", vid); fflush(stdout);
     return 0;
 }
@@ -835,8 +853,40 @@ static void update_tint(void) {
     tint_on = tinted;
 }
 
+// Adaptive buffering: a late frame is a visible flash, so deepen the queue at once and relax after 90 quiet seconds.
+static void set_level(int n) {
+    buf_level = n; active_slots = 4 + n;
+    scfg.queueDepth = 3 + n;
+    [stream updateConfiguration:scfg completionHandler:^(NSError *e) { if (e) printf("could not change the capture queue: %s\n", e.localizedDescription.UTF8String); }];
+}
+static void report_late(void) {              // runs on the engine thread: printing from the USB thread could delay it
+    if (late_n - late_printed > 32) late_printed = late_n - 32;
+    for (; late_printed < late_n; late_printed++) {
+        struct late_rec r = late_ring[late_printed % 32];
+        int full = r.inflight >= r.active;
+        if (full) late_bus++; else late_host++;
+        printf("late frame: %.0f ms gap, %d of %d frames queued -> %s; %lu new captures since the last one; frame %u KB (bus-side %lu, host-side %lu so far)\n",
+               r.gap_ms, r.inflight, r.active, full ? "queue was full: the USB link or chip was slow" : "queue had run dry: our side (thread or capture) was late",
+               r.cap - late_last_cap, r.kb, late_bus, late_host);
+        late_last_cap = r.cap; fflush(stdout);
+    }
+}
+static void adapt_buffering(void) {
+    report_late();
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (late_events != adapt_seen) {
+        adapt_seen = late_events; adapt_calm = now;
+        if (buf_mode == 2 && buf_level < 2) { set_level(buf_level + 1); printf("late frame: buffering deepened to %d frames\n", 4 + buf_level); fflush(stdout); }
+    } else if (buf_mode == 2 && buf_level > 0 && now - adapt_calm > 90000000000ull) {
+        adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %d frames\n", 4 + buf_level); fflush(stdout);
+    }
+    for (int i = 0; i < active_slots; i++)                          // wake any spare slot that is now needed
+        if (slots[i].parked && running && !paused) { slots[i].parked = 0; submit_pair(&slots[i]); }
+}
+
 int fl_tick(void) {
     if (!running) return 0;
+    adapt_buffering();
     ++tint_poll;
     update_tint();                                        // every 250 ms: Night Shift slider changes follow almost at once
     if (tint_poll > 12 && tint_poll % 4 == 1 && vdisplay) {      // did the user pick another resolution in Displays settings?
