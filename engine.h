@@ -41,6 +41,8 @@ void fl_stop(void);
 // Returns 0 = healthy, -1 = adapter gone or USB failure, -2 = stuck/capture died (restart needed).
 int fl_tick(void);
 
+// Average and worst time (ms) spent converting or encoding one frame since the last call.
+void fl_encode_stats(double *avg_ms, double *max_ms, unsigned long *frames);
 void fl_stats(unsigned long *sent, unsigned long *captured, unsigned long *usb_errors, int *stalls);
 void fl_set_verbose(int v);
 

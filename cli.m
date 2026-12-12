@@ -35,7 +35,8 @@ int main(int argc, char **argv) {
                 if (tick % 20 == 19) {
                     unsigned long sent, cap, errs; int stalls;
                     fl_stats(&sent, &cap, &errs, &stalls);
-                    printf("  t=%3ds  sent %lu/s  frame %u KB  | USB errors %lu, stalls %d\n", (tick + 1) / 4, (sent - lastsent) / 5, fl_frame_size() / 1024, errs, stalls);
+                    double eavg, emax; unsigned long ef; fl_encode_stats(&eavg, &emax, &ef);
+                    printf("  t=%3ds  sent %lu/s  frame %u KB  | USB errors %lu, stalls %d | convert/encode: %lu frames, avg %.2f ms, worst %.2f ms\n", (tick + 1) / 4, (sent - lastsent) / 5, fl_frame_size() / 1024, errs, stalls, ef, eavg, emax);
                     fflush(stdout);
                     lastsent = sent;
                 }

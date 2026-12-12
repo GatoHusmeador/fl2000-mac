@@ -248,6 +248,10 @@ static unsigned W, H, frame_bytes, bpp = 2;
 static int compressed = 1, comp24 = 0;
 // Buffering: 0 = short queue, 1 = deep queue, 2 = adaptive (starts at level 1, deepens on late frames, relaxes when calm).
 // "level" 0..2 means 4..6 transfer slots in flight and a capture queue of 3..5. All 6 slots are always allocated.
+static volatile uint64_t enc_ns, enc_n, enc_max;           // time spent converting/encoding frames
+void fl_encode_stats(double *avg_ms, double *max_ms, unsigned long *frames) {
+    uint64_t n = enc_n; if (avg_ms) *avg_ms = n ? enc_ns / 1e6 / n : 0; if (max_ms) *max_ms = enc_max / 1e6; if (frames) *frames = n; enc_ns = enc_n = enc_max = 0;
+}
 static int nslots = 6, buf_mode = 1, buf_level = 2;
 static volatile int active_slots = 6;
 static volatile unsigned long late_events;
@@ -557,10 +561,12 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
     pthread_mutex_unlock(&mu);
     if (idx < 0) return;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (comp24) buflen[idx] = encode24(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
     else if (compressed) buflen[idx] = encode(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
     else { convert(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]); buflen[idx] = frame_bytes; }
     last_size = buflen[idx];
+    { uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt; }
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
 }
