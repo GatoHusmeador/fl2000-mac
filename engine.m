@@ -1180,7 +1180,7 @@ static void dump_stalled(int n) {
     if (f) { fwrite(bufs[oldest->buf], 1, len, f); fclose(f); }
     printf("  stalled frame: %d in flight, oldest %u KB stuck for %.0f ms, saved to %s\n", infl, len / 1024, age / 1e6, f ? p.UTF8String : "(could not write)");
 }
-static uint64_t summary_at = 0, summary_real = 0, summary_rep = 0;
+static uint64_t summary_at = 0; static unsigned long summary_real = 0, summary_rep = 0;
 static void periodic_summary(void) {      // one line every 5 minutes: how often the frames were late, and the display delay
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!summary_at) { summary_at = now; return; }
