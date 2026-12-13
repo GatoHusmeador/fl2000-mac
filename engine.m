@@ -152,6 +152,56 @@ static void it_upd(unsigned reg, uint8_t mask, uint8_t val) {
     it_wr(reg, (cur & ~mask) | (val & mask));
 }
 
+// ---------------- HDMI mode and audio (experimental, off unless asked) ----------------
+// The adapter carries a separate USB audio chip (HZD100) wired to the IT66121's I2S input. Our normal output is DVI (no
+// infoframes), so nothing reaches the HDMI cable. This switches the bridge to HDMI signalling and sets up 48 kHz stereo
+// I2S with an external 256fs clock, following the open Linux IT66121 driver and what the vendor's Windows driver writes.
+static int audio_on = 0;
+void fl_set_audio(int on) { audio_on = on; }
+static void it_wr_bank1(unsigned reg, uint8_t v) { it_upd(0x0F, 1, 1); it_wr(reg & 0xff, v); it_upd(0x0F, 1, 0); }
+static uint8_t it_rd_bank1(unsigned reg) { it_upd(0x0F, 1, 1); uint8_t v = it_rd(reg & 0xff); it_upd(0x0F, 1, 0); return v; }
+static void audio_setup(const char *mode) {
+    // AVI infoframe: RGB, 16:9, full-range RGB (our pixels are full range), the mode's CEA code
+    unsigned vic = !strcmp(mode, "1080p") ? 16 : !strcmp(mode, "720p") ? 4 : !strcmp(mode, "480p") ? 1 : 0;
+    uint8_t avi[5] = { 0x10, (uint8_t)(vic ? 0xa8 : 0x88), 0x08, (uint8_t)vic, 0x00 };
+    unsigned sum = 0x82 + 0x02 + 0x0d; for (int i = 0; i < 5; i++) sum += avi[i];
+    for (int i = 0; i < 5; i++) it_wr_bank1(0x158 + i, avi[i]);
+    it_wr_bank1(0x15D, (uint8_t)(0x100 - (sum & 0xff)));
+    it_wr(0xC0, 0x01);                       // HDMI signalling
+    it_wr(0xCD, 0x03);                       // send the AVI infoframe every frame
+
+    it_wr(0x04, 0x15);                       // hold the audio blocks in reset while configuring
+    it_wr(0x58, 0x15);                       // clock: auto oversampling, external 256fs MCLK, auto input clock
+    it_upd(0xE0, 0x10, 0);                   // I2S input, not S/PDIF
+    unsigned n = 6144;                       // 48 kHz
+    it_wr_bank1(0x133, n & 0xff); it_wr_bank1(0x134, (n >> 8) & 0xff); it_wr_bank1(0x135, (n >> 16) & 0xf);
+    it_wr(0xF8, 0xC3); it_wr(0xF8, 0xA5);   // unlock, choose the hardware CTS, lock
+    it_upd(0xC5, 0x02, 0);
+    it_wr(0xF8, 0xFF);
+    it_wr(0xE0, 0x00); it_wr(0xE1, 0x01); it_wr(0xE2, 0xE4); it_wr(0xE3, 0x00); it_wr(0xE4, 0x00); it_wr(0xE5, 0x00);   // 16-bit I2S, 1 source
+    it_wr_bank1(0x191, 0x00); it_wr_bank1(0x192, 0x00); it_wr_bank1(0x193, 0x01); it_wr_bank1(0x194, 0x02);   // channel status: stereo
+    it_wr_bank1(0x198, 0x02); it_wr_bank1(0x199, (uint8_t)(((~2u) << 4) & 0xf0) | 0x2);                       // 48 kHz, 16-bit
+    uint8_t aif[5] = { 0x01, 0, 0, 0, 0 };   // audio infoframe: 2 channels, "refer to stream header"
+    sum = 0x84 + 0x01 + 0x0a; for (int i = 0; i < 5; i++) sum += aif[i];
+    for (int i = 0; i < 5; i++) it_wr_bank1(0x168 + i, aif[i]);
+    it_wr_bank1(0x16D, (uint8_t)(0x100 - (sum & 0xff)));
+    it_wr(0xCE, 0x03);
+    it_upd(0x04, 0x14, 0);                   // release the audio reset
+    it_upd(0xE0, 0x0f, 0x01);                // enable I2S input 0
+    it_upd(0xC1, 0x01, 0);                   // not muted
+}
+static void audio_report(void) {
+    uint32_t cts = (it_rd_bank1(0x1A2) << 12) | (it_rd_bank1(0x1A1) << 4) | (it_rd_bank1(0x1A0) >> 4);
+    printf("audio: HDMI mode on; measured audio clock count (CTS) %u (%s); status 0x%02x 0x%02x\n", cts, cts ? "audio clock present" : "no audio clock from the audio chip",
+           it_rd(0x06), it_rd(0x0E));
+    printf("audio: bank0 C0=%02x C1=%02x CD=%02x CE=%02x 04=%02x 58=%02x E0..E5=%02x %02x %02x %02x %02x %02x\n", it_rd(0xC0), it_rd(0xC1), it_rd(0xCD), it_rd(0xCE), it_rd(0x04), it_rd(0x58),
+           it_rd(0xE0), it_rd(0xE1), it_rd(0xE2), it_rd(0xE3), it_rd(0xE4), it_rd(0xE5));
+    printf("audio: bank1 N=%02x %02x %02x  CTS=%02x %02x %02x  AVI=%02x %02x %02x %02x %02x sum %02x  AIF=%02x sum %02x  A0..A3=%02x %02x %02x %02x\n", it_rd_bank1(0x133), it_rd_bank1(0x134), it_rd_bank1(0x135),
+           it_rd_bank1(0x130), it_rd_bank1(0x131), it_rd_bank1(0x132), it_rd_bank1(0x158), it_rd_bank1(0x159), it_rd_bank1(0x15A), it_rd_bank1(0x15B), it_rd_bank1(0x15C), it_rd_bank1(0x15D),
+           it_rd_bank1(0x168), it_rd_bank1(0x16D), it_rd_bank1(0x1A0), it_rd_bank1(0x1A1), it_rd_bank1(0x1A2), it_rd_bank1(0x1A3));
+    fflush(stdout);
+}
+
 // ---------------- clock and timing math (same method as the Linux driver) ----------------
 #define XTAL 10000000ull
 #define VCO_MIN 62500000ull
@@ -978,6 +1028,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     it_upd(0x0F, 1u << 4, 0);
     it_upd(0xC1, 0x01, 0);
     it_wr(0xC6, 0x03);
+    if (audio_on) { audio_setup(m.name); usleep(1500000); audio_report(); }
     if (io_err) FAIL("USB register access failed (bridge setup)");
     printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
 

@@ -25,6 +25,7 @@ int main(int argc, char **argv) {
             fl_set_gpu(getenv("FL_GPU") != NULL);
             fl_set_depth(getenv("FL_DEPTH") ? atoi(getenv("FL_DEPTH")) : 0);
             fl_set_libusb_rt(getenv("FL_LIBUSB_RT") != NULL);
+            fl_set_audio(getenv("FL_AUDIO") != NULL);
             fl_set_chipdiag(getenv("FL_CHIPDIAG") != NULL);
             fl_set_starve(getenv("FL_STARVE") != NULL);
             enum fl_format fmt = getenv("FL_C24") ? FL_COMPRESSED24 : getenv("FL_RGB888") ? FL_RGB888 : getenv("FL_RGB565") ? FL_RGB565_DITHER : FL_COMPRESSED;
