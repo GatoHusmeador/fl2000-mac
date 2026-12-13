@@ -8,7 +8,7 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Status: beta (0.4.2).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
+> **Status: beta (0.4.3).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
 > our USB library's thread being scheduled late and is fixed in 0.4.1 (see [Still being worked on](#still-being-worked-on)).
 > Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
