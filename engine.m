@@ -138,6 +138,8 @@ static void read_edid(void) {
         else if (d[3] == 0xfc) { memcpy(edid.name, d + 5, 13); for (int i = 0; i < 13; i++) if (edid.name[i] == '\n') edid.name[i] = 0; }
     }
     printf("monitor: %s (%ux%u native)\n", edid.name[0] ? edid.name : "unnamed", edid.pref_w, edid.pref_h);
+    if (getenv("FL_EDIDINFO")) printf("  primaries R %.3f,%.3f G %.3f,%.3f B %.3f,%.3f W %.3f,%.3f\n", edid.prim[0], edid.prim[1], edid.prim[2], edid.prim[3], edid.prim[4], edid.prim[5], edid.prim[6], edid.prim[7]);
+    if (verbose || getenv("FL_EDIDINFO")) printf("  EDID vendor 0x%04x product 0x%04x serial 0x%08x size %ux%u mm, %u blocks read\n", edid.vendor, edid.product, edid.serial, edid.mm_w, edid.mm_h, n / 128);
 }
 
 static uint8_t it_rd(unsigned reg) { return (i2c_dword(1, reg & ~3u, 0) >> ((reg & 3) * 8)) & 0xff; }
@@ -1001,6 +1003,11 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (io_err) FAIL("USB register access failed");
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
+    if (getenv("FL_EDID_SERIAL")) edid.serial = (unsigned)strtoul(getenv("FL_EDID_SERIAL"), NULL, 0);
+    if (getenv("FL_EDID_NOSIZE")) edid.mm_w = edid.mm_h = 0;
+    if (getenv("FL_EDID_VENDOR")) edid.vendor = (unsigned)strtoul(getenv("FL_EDID_VENDOR"), NULL, 0);
+    if (getenv("FL_EDID_NONAME")) edid.name[0] = 0;
+    if (getenv("FL_EDID_PRODUCT")) edid.product = (unsigned)strtoul(getenv("FL_EDID_PRODUCT"), NULL, 0);
     if (getenv("FL_NOEDID")) { edid.valid = 0; printf("FL_NOEDID: using a generic monitor identity\n"); }
     set_pll(&modepll);
     fl_wr(R_HS1, (m.hd << 16) | m.ht);
@@ -1060,6 +1067,9 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
 
     // virtual display + capture
+    static unsigned bad_ident[3]; static int bad_ident_set = 0;     // a monitor identity macOS refused to offer for capture (some TVs)
+    int generic_ident = bad_ident_set && bad_ident[0] == edid.vendor && bad_ident[1] == edid.product && bad_ident[2] == edid.serial;
+retry_virtual_display:;
     __block CGVirtualDisplay *vd = nil;
     __block BOOL vok = NO;
     unsigned vw = W, vh = H;
@@ -1068,12 +1078,14 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         d.name = edid.valid && edid.name[0] ? [NSString stringWithUTF8String:edid.name] : @"USB display (FL2000)";
         d.maxPixelsWide = 1920; d.maxPixelsHigh = 1080;
         d.sizeInMillimeters = edid.mm_w ? CGSizeMake(edid.mm_w, edid.mm_h) : CGSizeMake(509, 286);
-        d.vendorID = edid.valid ? edid.vendor : 0x1d5c; d.productID = edid.valid ? edid.product : 0x2000; d.serialNum = edid.valid ? edid.serial : 1;
-        if (edid.valid && [d respondsToSelector:@selector(setRedPrimary:)]) {
+        BOOL real_ident = edid.valid && !generic_ident;       // the monitor's own vendor/product/serial (colour profiles key on them)
+        d.vendorID = real_ident ? edid.vendor : 0x1d5c; d.productID = real_ident ? edid.product : 0x2000; d.serialNum = real_ident ? edid.serial : 1;
+        if (edid.valid && !getenv("FL_EDID_NOPRIM") && [d respondsToSelector:@selector(setRedPrimary:)]) {
             d.redPrimary = CGPointMake(edid.prim[0], edid.prim[1]); d.greenPrimary = CGPointMake(edid.prim[2], edid.prim[3]);
             d.bluePrimary = CGPointMake(edid.prim[4], edid.prim[5]); d.whitePoint = CGPointMake(edid.prim[6], edid.prim[7]);
         }
         d.queue = dispatch_get_main_queue();
+        if (getenv("FL_EDIDINFO")) printf("virtual display identity: '%s' vendor 0x%x product 0x%x serial 0x%x size %.0fx%.0f mm primaries %s\n", d.name.UTF8String, d.vendorID, d.productID, d.serialNum, d.sizeInMillimeters.width, d.sizeInMillimeters.height, (edid.valid && !getenv("FL_EDID_NOPRIM")) ? "yes" : "default");
         vd = [[CGVirtualDisplay alloc] initWithDescriptor:d];
         CGVirtualDisplaySettings *vs = [[CGVirtualDisplaySettings alloc] init];
         vs.hiDPI = 0;
@@ -1113,6 +1125,13 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         dispatch_semaphore_signal(sem);
     }];
     if (wait_sem(sem, 10)) FAIL("timed out asking macOS for the displays (Screen Recording permission?)");
+    if (!serr && !target && edid.valid && !generic_ident) {
+        printf("macOS did not offer the virtual display under this monitor's own vendor/product/serial; retrying with a generic one\n"); fflush(stdout);
+        bad_ident[0] = edid.vendor; bad_ident[1] = edid.product; bad_ident[2] = edid.serial; bad_ident_set = 1; generic_ident = 1;
+        on_main(^{ vdisplay = nil; vd = nil; });
+        usleep(1500000);
+        goto retry_virtual_display;
+    }
     if (serr || !target) FAIL("cannot capture the virtual display: %s. Allow Screen Recording in System Settings > Privacy & Security",
                               serr ? serr.localizedDescription.UTF8String : "not offered");
     SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];

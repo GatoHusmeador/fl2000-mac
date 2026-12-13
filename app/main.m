@@ -9,7 +9,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 
 @interface Delegate : NSObject <NSApplicationDelegate>
 @property(strong) NSStatusItem *item;
-@property(strong) NSMenuItem *statusLine, *enableItem, *loginItem, *deepItem;
+@property(strong) NSMenuItem *statusLine, *enableItem, *loginItem, *deepItem, *audioItem;
 @property(strong) NSArray<NSMenuItem *> *modeItems, *colourItems;
 @property(strong) dispatch_queue_t q;             // serial queue for every engine call
 @property(strong) dispatch_source_t timer;
@@ -90,6 +90,9 @@ static NSArray *kModes, *kColourTitles;
     self.enableItem = [[NSMenuItem alloc] initWithTitle:@"Enable extra display" action:@selector(toggleEnabled:) keyEquivalent:@""];
     self.enableItem.target = self;
     [m addItem:self.enableItem];
+    self.audioItem = [[NSMenuItem alloc] initWithTitle:@"HDMI audio (choose \"HZD100\" in Sound settings)" action:@selector(toggleAudio:) keyEquivalent:@""];
+    self.audioItem.target = self;
+    [m addItem:self.audioItem];
 
     [m addItem:NSMenuItem.separatorItem];
     self.loginItem = [[NSMenuItem alloc] initWithTitle:@"Open at login" action:@selector(toggleLogin:) keyEquivalent:@""];
@@ -118,10 +121,16 @@ static NSArray *kModes, *kColourTitles;
         NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"FL2000 Display"];
         self.item.button.image = img;
         self.enableItem.state = [self enabled] ? NSControlStateValueOn : NSControlStateValueOff;
+        self.audioItem.state = [self audioOn] ? NSControlStateValueOn : NSControlStateValueOff;
         self.loginItem.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     });
 }
 
+- (BOOL)audioOn { return [self.d objectForKey:@"audio"] ? [self.d boolForKey:@"audio"] : YES; }   // HDMI mode + audio is on unless switched off
+- (void)toggleAudio:(id)s {
+    [self.d setBool:![self audioOn] forKey:@"audio"];
+    dispatch_async(self.q, ^{ [self applySettings]; });
+}
 - (void)toggleEnabled:(id)s {
     [self.d setBool:[self enabled] forKey:@"disabled"];   // flips
     dispatch_async(self.q, ^{ [self applySettings]; });
@@ -213,7 +222,7 @@ static NSArray *kModes, *kColourTitles;
     fl_set_gpu([self.d objectForKey:@"gpu"] ? [self.d boolForKey:@"gpu"] : YES);   // raw formats are converted on the GPU unless `gpu` is set to false
     fl_set_chunks((int)[self.d integerForKey:@"chunks"]);
     fl_set_libusb_rt([self.d objectForKey:@"libusbrt"] ? [self.d boolForKey:@"libusbrt"] : YES);   // libusb's own thread runs real-time unless `libusbrt` is false
-    fl_set_audio([self.d boolForKey:@"audio"]);                    // hidden, experimental: HDMI mode + audio setup
+    fl_set_audio([self audioOn]);                    // hidden, experimental: HDMI mode + audio setup
     fl_set_depth((int)[self.d integerForKey:@"depth"]);           // hidden: fixed frames in flight (2-6), 0 = adaptive
     fl_set_chipdiag([self.d boolForKey:@"chipdiag"]);             // hidden: log the chip's status registers    // hidden experiment; 0 or 1 = whole frame in one transfer
     int rc = fl_start([[self mode] UTF8String], (enum fl_format)c, err, sizeof err);
