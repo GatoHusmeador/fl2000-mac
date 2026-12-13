@@ -269,6 +269,7 @@ static const struct mode modes[] = {
     {"1080p", 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},
     {"480p", 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0, 0},
     {"800x600", 40000, 800, 840, 968, 1056, 600, 601, 605, 628, 1, 1},      // VESA SVGA 60 Hz: the size the vendor driver gives a USB 2.0 link
+    {"1080p30", 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},   // CEA 1080p30: half the pixel clock of 1080p60 (test only)
 };
 
 static int mode_calc(struct mode *m, struct pll *p) {
@@ -1092,7 +1093,7 @@ retry_virtual_display:;
         vs.hiDPI = 0;
         NSMutableArray *ml = [NSMutableArray arrayWithObject:[[CGVirtualDisplayMode alloc] initWithWidth:vw height:vh refreshRate:60]];
         for (unsigned k = 0; k < sizeof modes / sizeof *modes; k++)           // the other modes, chosen in macOS Displays settings
-            if ((modes[k].hd != vw || modes[k].vd != vh) && strcmp(modes[k].name, "800x600")) [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:modes[k].hd height:modes[k].vd refreshRate:60]];
+            if ((modes[k].hd != vw || modes[k].vd != vh) && strcmp(modes[k].name, "800x600") && strcmp(modes[k].name, "1080p30")) [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:modes[k].hd height:modes[k].vd refreshRate:60]];
         vs.modes = ml;
         vok = vd && [vd applySettings:vs];
         vdisplay = vd;

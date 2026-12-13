@@ -150,43 +150,93 @@ static int compareVersions(NSString *a, NSString *b) {
     }
     return 0;
 }
-- (void)lookForUpdate:(void (^)(NSString *latest, NSString *url, NSString *error))done {
+- (void)lookForUpdate:(void (^)(NSString *latest, NSString *url, NSString *zip, NSString *error))done {
     NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kReleasesAPI]];
     [rq setValue:[NSString stringWithFormat:@"FL2000Display/%@", [self version]] forHTTPHeaderField:@"User-Agent"];   // nothing about the user or machine
     [rq setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
     rq.timeoutInterval = 15;
     [[NSURLSession.sharedSession dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        NSString *best = nil, *bestURL = nil;
+        NSString *best = nil, *bestURL = nil, *bestZip = nil;
         NSArray *rel = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-        if (![rel isKindOfClass:NSArray.class]) { done(nil, nil, e ? e.localizedDescription : @"GitHub did not answer with a release list"); return; }
+        if (![rel isKindOfClass:NSArray.class]) { done(nil, nil, nil, e ? e.localizedDescription : @"GitHub did not answer with a release list"); return; }
         for (NSDictionary *r1 in rel) {
             if ([r1[@"draft"] boolValue]) continue;
             NSString *tag = r1[@"tag_name"]; if (![tag isKindOfClass:NSString.class]) continue;
-            if (!best || compareVersions(tag, best) > 0) { best = tag; bestURL = r1[@"html_url"]; }
+            if (!best || compareVersions(tag, best) > 0) {
+                best = tag; bestURL = r1[@"html_url"]; bestZip = nil;
+                for (NSDictionary *as in r1[@"assets"]) {
+                    NSString *u = as[@"browser_download_url"];
+                    if ([u isKindOfClass:NSString.class] && [u hasSuffix:@"-macos-arm64.zip"] && [u hasPrefix:@"https://github.com/GatoHusmeador/fl2000-mac/releases/download/"]) bestZip = u;
+                }
+            }
         }
-        done(best, bestURL ?: kProjectURL, best ? nil : @"no releases found");
+        done(best, bestURL ?: kProjectURL, bestZip, best ? nil : @"no releases found");
     }] resume];
 }
 - (void)checkUpdates:(id)s {
-    [self lookForUpdate:^(NSString *latest, NSString *url, NSString *err) {
+    [self lookForUpdate:^(NSString *latest, NSString *url, NSString *zip, NSString *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
             NSAlert *a = [[NSAlert alloc] init];
             if (err) { a.messageText = @"Could not check for updates"; a.informativeText = err; [a addButtonWithTitle:@"OK"]; [a runModal]; return; }
             BOOL newer = compareVersions(latest, [self version]) > 0;
+            BOOL canInstall = newer && zip && [[NSFileManager defaultManager] isWritableFileAtPath:NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent];
             a.messageText = newer ? [NSString stringWithFormat:@"%@ is available", latest] : @"You're up to date";
-            a.informativeText = [NSString stringWithFormat:@"You have %@. The newest release is %@.%@", [self version], latest, newer ? @" Download it from the release page; replacing the app asks for Screen Recording permission again." : @""];
-            if (newer) { [a addButtonWithTitle:@"Open Release Page"]; [a addButtonWithTitle:@"Later"]; }
-            else [a addButtonWithTitle:@"OK"];
+            a.informativeText = [NSString stringWithFormat:@"You have %@. The newest release is %@.%@", [self version], latest,
+                canInstall ? @"\n\nInstall Update downloads it, replaces this app, clears the old Screen Recording entry and restarts. You will need to allow Screen Recording once more (System Settings > Privacy & Security)." : (newer ? @" Download it from the release page." : @"")];
+            if (canInstall) [a addButtonWithTitle:@"Install Update"];
+            if (newer) { [a addButtonWithTitle:@"Open Release Page"]; [a addButtonWithTitle:@"Later"]; } else [a addButtonWithTitle:@"OK"];
             [NSApp activateIgnoringOtherApps:YES];
-            if ([a runModal] == NSAlertFirstButtonReturn && newer) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
+            NSModalResponse r = [a runModal];
+            if (canInstall && r == NSAlertFirstButtonReturn) [self installUpdate:zip version:latest];
+            else if (newer && r == (canInstall ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn)) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
         });
     }];
+}
+static void failAlert(NSString *what, NSString *why) {
+    dispatch_async(dispatch_get_main_queue(), ^{ NSAlert *a = [[NSAlert alloc] init]; a.messageText = what; a.informativeText = why; [a addButtonWithTitle:@"OK"]; [NSApp activateIgnoringOtherApps:YES]; [a runModal]; });
+}
+// Download the release zip, check it is this app and newer, then hand over to a small script that waits for us to quit,
+// swaps the bundle, clears the stale Screen Recording grant (the entry belongs to the old signature) and opens the new copy.
+- (void)installUpdate:(NSString *)zipURL version:(NSString *)latest {
+    NSURLRequest *rq = [NSURLRequest requestWithURL:[NSURL URLWithString:zipURL]];
+    [[NSURLSession.sharedSession downloadTaskWithRequest:rq completionHandler:^(NSURL *tmp, NSURLResponse *resp, NSError *e) {
+        if (!tmp || e || ((NSHTTPURLResponse *)resp).statusCode != 200) { failAlert(@"Download failed", e ? e.localizedDescription : @"GitHub did not return the file."); return; }
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *work = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"fl2000-update-%d", getpid()]];
+        [fm removeItemAtPath:work error:nil]; [fm createDirectoryAtPath:work withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *zip = [work stringByAppendingPathComponent:@"update.zip"]; [fm moveItemAtURL:tmp toURL:[NSURL fileURLWithPath:zip] error:nil];
+        NSString *out = [work stringByAppendingPathComponent:@"new"];
+        NSTask *un = [[NSTask alloc] init]; un.launchPath = @"/usr/bin/ditto"; un.arguments = @[@"-x", @"-k", zip, out];
+        [un launch]; [un waitUntilExit];
+        NSString *app = [out stringByAppendingPathComponent:@"FL2000 Display.app"];
+        NSBundle *nb = [NSBundle bundleWithPath:app];
+        NSString *nv = [nb objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        if (un.terminationStatus || !nb || ![nb.bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier] || !nv || compareVersions(nv, [self version]) <= 0) {
+            failAlert(@"The downloaded update is not valid", @"It is not a newer copy of this app, so nothing was changed."); return; }
+        NSTask *cs = [[NSTask alloc] init]; cs.launchPath = @"/usr/bin/codesign"; cs.arguments = @[@"--verify", @"--deep", app];
+        [cs launch]; [cs waitUntilExit];
+        if (cs.terminationStatus) { failAlert(@"The downloaded update is damaged", @"Its signature did not verify, so nothing was changed."); return; }
+        NSString *dest = NSBundle.mainBundle.bundlePath;
+        NSString *script = [work stringByAppendingPathComponent:@"swap.sh"];
+        NSString *body = @"#!/bin/sh\n"
+            "# args: pid new-app dest bundle-id\n"
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.5; done\n"
+            "mv \"$3\" \"$3.old\" || exit 1\n"
+            "if /usr/bin/ditto \"$2\" \"$3\"; then rm -rf \"$3.old\"; else rm -rf \"$3\"; mv \"$3.old\" \"$3\"; open \"$3\"; exit 1; fi\n"
+            "/usr/bin/tccutil reset ScreenCapture \"$4\" >/dev/null 2>&1\n"
+            "open \"$3\"\n";
+        [body writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSTask *sw = [[NSTask alloc] init]; sw.launchPath = @"/bin/sh";
+        sw.arguments = @[script, [NSString stringWithFormat:@"%d", getpid()], app, dest, NSBundle.mainBundle.bundleIdentifier];
+        [sw launch];
+        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+    }] resume];
 }
 - (void)quietUpdateCheck {          // once a day at most; only changes the menu item. Hidden default `updatecheck` = false turns it off.
     if ([self.d objectForKey:@"updatecheck"] && ![self.d boolForKey:@"updatecheck"]) return;
     NSDate *last = [self.d objectForKey:@"lastupdatecheck"];
     if (last && -[last timeIntervalSinceNow] < 86400) return;
-    [self lookForUpdate:^(NSString *latest, NSString *url, NSString *err) {
+    [self lookForUpdate:^(NSString *latest, NSString *url, NSString *zip, NSString *err) {
         if (err) return;
         [self.d setObject:NSDate.date forKey:@"lastupdatecheck"];
         if (compareVersions(latest, [self version]) > 0)

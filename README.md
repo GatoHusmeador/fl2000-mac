@@ -34,6 +34,15 @@ This is the honest list of what is not finished, so you know what to expect:
 - **Sleep/wake:** after a long sleep the extra display once did not come back on its own.
 - **Not done yet:** more EDID modes, DDC/CI input switching, other FL2000 variants.
 
+## Updates
+
+The menu has **Check for Updates…** (and a quiet check once a day, which only changes the menu text; the hidden
+`updatecheck` default turns it off). It asks GitHub's public release list, sending only the app name and version. If a newer release exists
+it offers **Install Update**: it downloads the release zip, checks it is a newer copy of this app with a valid
+signature, then quits, replaces the app, clears the old Screen Recording entry (it belongs to the old signature) and
+reopens it. You allow Screen Recording once more afterwards. If the app is not in a writable folder it just opens the
+release page.
+
 ## Build and install
 
 ```sh
