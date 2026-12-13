@@ -452,6 +452,15 @@ static void restart_stream(void) {
     paused = 1;
     for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_cancel_transfer(slots[i].frame[k]); libusb_cancel_transfer(slots[i].zlp); }
     for (int i = 0; i < 50 && inflight > 0; i++) usleep(20000);
+    // where did each in-flight frame stop? (status 0 = completed, 3 = cancelled; bytes the host controller moved before the cancel)
+    printf("  stall state:");
+    for (int i = 0; i < active_slots && i < nslots; i++) {
+        struct slot *sl = &slots[i];
+        unsigned moved = 0, total = 0; int st = 0;
+        for (int k = 0; k < nch; k++) { moved += sl->frame[k]->actual_length; total += sl->frame[k]->length; if (sl->frame[k]->status) st = sl->frame[k]->status; }
+        printf(" [slot %d: data %u of %u bytes (%d%%), status %d, zlp status %d]", i, moved, total, total ? (int)(100.0 * moved / total) : 0, st, sl->zlp->status);
+    }
+    printf("\n"); fflush(stdout);
     libusb_clear_halt(h, EP_OUT);
     paused = 0;
     for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
