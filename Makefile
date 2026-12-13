@@ -14,7 +14,7 @@ usbdisplay: cli.m engine.o
 	clang -fobjc-arc -O2 -Wall $(INC) cli.m engine.o $(LIBS) $(FW) -o $@
 
 # Menu-bar app: libusb is copied into the bundle so it runs without Homebrew.
-$(APP): app/main.m app/Info.plist app/icons/AppIcon.icns engine.o engine.h
+$(APP): app/main.m app/Info.plist app/icons/AppIcon.icns $(wildcard app/icons/menu-*.png) engine.o engine.h
 	rm -rf $(APP) && mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks $(APP)/Contents/Resources
 	clang -fobjc-arc -O2 -Wall $(INC) app/main.m engine.o $(LIBS) $(FW) -framework AppKit -framework ServiceManagement -o $(APP)/Contents/MacOS/FL2000Display
 	cp app/Info.plist $(APP)/Contents/Info.plist
