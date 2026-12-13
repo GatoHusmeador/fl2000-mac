@@ -68,6 +68,8 @@ static NSArray *kModes, *kColourTitles;
     NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
     [nc addObserver:self selector:@selector(willSleep:) name:NSWorkspaceWillSleepNotification object:nil];
     [nc addObserver:self selector:@selector(didWake:) name:NSWorkspaceDidWakeNotification object:nil];
+    // The stream can start at the lock screen and then get no frames until the user unlocks, so restart it on unlock.
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(screenUnlocked:) name:@"com.apple.screenIsUnlocked" object:nil];
 
     self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.q);
     dispatch_source_set_timer(self.timer, DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
@@ -301,6 +303,16 @@ static void failAlert(NSString *what, NSString *why) {
         self.sleeping = NO;
         self.state = [self enabled] ? StWaiting : StDisabled;
         self.holdoff = 12;       // 3 s for USB to come back
+        [self refreshUI];
+    });
+}
+
+- (void)screenUnlocked:(NSNotification *)n {
+    dispatch_async(self.q, ^{
+        if (self.state != StRunning || self.sleeping) return;
+        printf("screen unlocked: restarting the stream\n");
+        fl_stop();
+        self.state = StWaiting; self.holdoff = 1;
         [self refreshUI];
     });
 }
