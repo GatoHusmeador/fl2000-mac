@@ -8,7 +8,7 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Status: beta (0.4.1).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
+> **Status: beta (0.4.2).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
 > our USB library's thread being scheduled late and is fixed in 0.4.1 (see [Still being worked on](#still-being-worked-on)).
 > Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
@@ -132,11 +132,12 @@ the ordinary jitter, which suggests it is not simply a shortage of bandwidth.
 - The compressed formats are lossy or limited (15-bit, or 8-8-7 bits for compressed 24-bit) and can show banding.
 - Only 1080p, 720p and 640x480 at 60 Hz; the monitor's other EDID modes are not offered. No HiDPI/Retina scaled modes.
 - The extra display only exists while a user is logged in; it does not appear on the login screen.
-- **No audio yet.** Output is DVI signalling (no HDMI infoframes), so nothing is carried on the HDMI cable. The adapter
-  does appear to contain a separate USB audio chip (it shows up on the Mac as an audio output named "HZD100", and
-  vanishes with the adapter's USB cable) that feeds the HDMI chip, and the vendor's Windows driver sets the HDMI chip up
-  for audio. Switching our output to HDMI mode with audio is being worked on and is untested. For now send sound to the
-  Mac's own output or another device.
+- **HDMI audio (new, tested on one TV).** The adapter contains a separate USB audio chip that shows up on the Mac as an
+  output named **HZD100**. The app now puts the HDMI chip in real HDMI mode (infoframes, 48 kHz stereo) so that sound sent
+  to HZD100 comes out of the HDMI cable. Choose HZD100 in System Settings > Sound > Output; volume is on the monitor/TV.
+  It is on by default; the menu item "HDMI audio" turns it off (plain DVI signalling, no audio). A monitor without
+  speakers simply ignores the audio. Tested with one TV (clean 1 kHz tone and music); other monitors, other sample rates
+  and a DVI-only display on an HDMI-to-DVI cable are untested. Only 48 kHz stereo is configured.
 - Night Shift colour is an approximation (black-body curve scaled by its strength); f.lux uses the gamma table it sets.
 
 **Hardware and software**
