@@ -632,8 +632,11 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
         for (; x < W; x++) line[x] = s[x*4] | (s[x*4+1] << 8) | ((s[x*4+2] & 0xfe) << 16);
         x = 0;
         if (per_row && run) { n = put_run24(dst, n, first, run); run = 0; }  // experiment: every row starts a fresh run
-        if (lit_only) {                                                      // experiment: no runs at all, only literal units
-            for (unsigned i = 0; i < W; i++) { uint32_t px = line[i]; dst[n++] = px & 0xff; dst[n++] = (px >> 8) & 0xff; dst[n++] = ((px >> 17) & 0x7f) | 0x80; }
+        if (lit_only) {                                                      // experiment: 1 = only literal units; 2 = every literal followed by a repeat count of 1 (same bytes, all runs)
+            for (unsigned i = 0; i < W; i += (lit_only == 2 ? 2 : 1)) {
+                uint32_t px = line[i]; dst[n++] = px & 0xff; dst[n++] = (px >> 8) & 0xff; dst[n++] = ((px >> 17) & 0x7f) | 0x80;
+                if (lit_only == 2) { dst[n++] = 1; dst[n++] = 0; dst[n++] = 0; }
+            }
             continue;
         }
         while (x < W) {
@@ -860,7 +863,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = depth_fixed ? depth_fixed : 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     if (getenv("FL_TOL")) tol_bits = atoi(getenv("FL_TOL"));
     wait_ticks = getenv("FL_WAIT") ? atoi(getenv("FL_WAIT")) * 4 : 0;
-    lit_only = getenv("FL_LITERAL") != NULL && atoi(getenv("FL_LITERAL")) > 0;
+    lit_only = getenv("FL_LITERAL") ? atoi(getenv("FL_LITERAL")) : 0;
     if (lit_only && compressed) printf("compressed stream: literal units only (no runs)\n");
     per_row = getenv("FL_ROWS") != NULL && atoi(getenv("FL_ROWS")) > 0;
     if (per_row && compressed) printf("compressed stream: every row starts a fresh run\n");
