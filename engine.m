@@ -1024,6 +1024,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         fl_upd(R_PXCLK, 1u << 24, 1u << 24);            // hardware decompression
     } else if (bpp == 2) fl_upd(R_PXCLK, 1u << 6, 1u << 6);   // RGB565 wire format
     fl_upd(R_PXCLK, 1u << 7, 1u << 7);
+    if (getenv("FL_PX_SET")) { uint32_t b = (uint32_t)strtoul(getenv("FL_PX_SET"), NULL, 16); fl_upd(R_PXCLK, b, b); printf("experiment: extra bits 0x%08x set in the pixel clock register -> 0x%08x\n", b, fl_rd(R_PXCLK)); }
     fl_upd(R_ACLK, (1u << 29) | (1u << 27) | (1u << 28) | (1u << 24), (1u << 28) | (1u << 24));
     fl_upd(0x801C, 0x3FFF0000, 0);
     fl_upd(R_USB_LPM, 1u << 13, 1u << 13);
