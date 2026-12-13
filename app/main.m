@@ -9,7 +9,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 
 @interface Delegate : NSObject <NSApplicationDelegate>
 @property(strong) NSStatusItem *item;
-@property(strong) NSMenuItem *statusLine, *enableItem, *loginItem, *deepItem, *audioItem;
+@property(strong) NSMenuItem *statusLine, *enableItem, *loginItem, *deepItem, *audioItem, *updateItem;
 @property(strong) NSArray<NSMenuItem *> *modeItems, *colourItems;
 @property(strong) dispatch_queue_t q;             // serial queue for every engine call
 @property(strong) dispatch_source_t timer;
@@ -63,6 +63,7 @@ static NSArray *kModes, *kColourTitles;
     self.state = StWaiting; self.message = @"";
     [self buildMenu];
     [self refreshUI];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self quietUpdateCheck]; });
 
     NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
     [nc addObserver:self selector:@selector(willSleep:) name:NSWorkspaceWillSleepNotification object:nil];
@@ -99,6 +100,10 @@ static NSArray *kModes, *kColourTitles;
     self.loginItem.target = self; [m addItem:self.loginItem];
     NSMenuItem *lg = [[NSMenuItem alloc] initWithTitle:@"Show log" action:@selector(showLog:) keyEquivalent:@""];
     lg.target = self; [m addItem:lg];
+    self.updateItem = [[NSMenuItem alloc] initWithTitle:@"Check for Updates…" action:@selector(checkUpdates:) keyEquivalent:@""];
+    self.updateItem.target = self; [m addItem:self.updateItem];
+    NSMenuItem *ab = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"About FL2000 Display %@", [self version]] action:@selector(showAbout:) keyEquivalent:@""];
+    ab.target = self; [m addItem:ab];
     [m addItem:NSMenuItem.separatorItem];
     [m addItem:[[NSMenuItem alloc] initWithTitle:@"Quit FL2000 Display" action:@selector(terminate:) keyEquivalent:@"q"]];
     self.item.menu = m;
@@ -130,6 +135,71 @@ static NSArray *kModes, *kColourTitles;
 - (void)toggleAudio:(id)s {
     [self.d setBool:![self audioOn] forKey:@"audio"];
     dispatch_async(self.q, ^{ [self applySettings]; });
+}
+// ---------------- version, About, update check (asks GitHub's public release list; installs nothing) ----------------
+static NSString *const kReleasesAPI = @"https://api.github.com/repos/GatoHusmeador/fl2000-mac/releases?per_page=10";
+static NSString *const kProjectURL = @"https://github.com/GatoHusmeador/fl2000-mac";
+- (NSString *)version { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"; }
+// "0.4.2-beta" -> 0.4.2 (suffix ignored); > 0 when a is newer than b
+static int compareVersions(NSString *a, NSString *b) {
+    NSArray *x = [[[a stringByReplacingOccurrencesOfString:@"v" withString:@""] componentsSeparatedByString:@"-"].firstObject componentsSeparatedByString:@"."];
+    NSArray *y = [[[b stringByReplacingOccurrencesOfString:@"v" withString:@""] componentsSeparatedByString:@"-"].firstObject componentsSeparatedByString:@"."];
+    for (NSUInteger i = 0; i < MAX(x.count, y.count); i++) {
+        int p = i < x.count ? [x[i] intValue] : 0, q = i < y.count ? [y[i] intValue] : 0;
+        if (p != q) return p > q ? 1 : -1;
+    }
+    return 0;
+}
+- (void)lookForUpdate:(void (^)(NSString *latest, NSString *url, NSString *error))done {
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kReleasesAPI]];
+    [rq setValue:[NSString stringWithFormat:@"FL2000Display/%@", [self version]] forHTTPHeaderField:@"User-Agent"];   // nothing about the user or machine
+    [rq setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    rq.timeoutInterval = 15;
+    [[NSURLSession.sharedSession dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSString *best = nil, *bestURL = nil;
+        NSArray *rel = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        if (![rel isKindOfClass:NSArray.class]) { done(nil, nil, e ? e.localizedDescription : @"GitHub did not answer with a release list"); return; }
+        for (NSDictionary *r1 in rel) {
+            if ([r1[@"draft"] boolValue]) continue;
+            NSString *tag = r1[@"tag_name"]; if (![tag isKindOfClass:NSString.class]) continue;
+            if (!best || compareVersions(tag, best) > 0) { best = tag; bestURL = r1[@"html_url"]; }
+        }
+        done(best, bestURL ?: kProjectURL, best ? nil : @"no releases found");
+    }] resume];
+}
+- (void)checkUpdates:(id)s {
+    [self lookForUpdate:^(NSString *latest, NSString *url, NSString *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSAlert *a = [[NSAlert alloc] init];
+            if (err) { a.messageText = @"Could not check for updates"; a.informativeText = err; [a addButtonWithTitle:@"OK"]; [a runModal]; return; }
+            BOOL newer = compareVersions(latest, [self version]) > 0;
+            a.messageText = newer ? [NSString stringWithFormat:@"%@ is available", latest] : @"You're up to date";
+            a.informativeText = [NSString stringWithFormat:@"You have %@. The newest release is %@.%@", [self version], latest, newer ? @" Download it from the release page; replacing the app asks for Screen Recording permission again." : @""];
+            if (newer) { [a addButtonWithTitle:@"Open Release Page"]; [a addButtonWithTitle:@"Later"]; }
+            else [a addButtonWithTitle:@"OK"];
+            [NSApp activateIgnoringOtherApps:YES];
+            if ([a runModal] == NSAlertFirstButtonReturn && newer) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
+        });
+    }];
+}
+- (void)quietUpdateCheck {          // once a day at most; only changes the menu item. Hidden default `updatecheck` = false turns it off.
+    if ([self.d objectForKey:@"updatecheck"] && ![self.d boolForKey:@"updatecheck"]) return;
+    NSDate *last = [self.d objectForKey:@"lastupdatecheck"];
+    if (last && -[last timeIntervalSinceNow] < 86400) return;
+    [self lookForUpdate:^(NSString *latest, NSString *url, NSString *err) {
+        if (err) return;
+        [self.d setObject:NSDate.date forKey:@"lastupdatecheck"];
+        if (compareVersions(latest, [self version]) > 0)
+            dispatch_async(dispatch_get_main_queue(), ^{ self.updateItem.title = [NSString stringWithFormat:@"Update available: %@…", latest]; });
+    }];
+}
+- (void)showAbout:(id)s {
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = [NSString stringWithFormat:@"FL2000 Display %@", [self version]];
+    a.informativeText = @"A user-space driver for Fresco Logic FL2000 USB 3.0 to HDMI adapters on Apple Silicon.\nGPL-2.0. Not affiliated with Fresco Logic.\n\n" "https://github.com/GatoHusmeador/fl2000-mac";
+    [a addButtonWithTitle:@"OK"]; [a addButtonWithTitle:@"Open Project Page"];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([a runModal] == NSAlertSecondButtonReturn) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:kProjectURL]];
 }
 - (void)toggleEnabled:(id)s {
     [self.d setBool:[self enabled] forKey:@"disabled"];   // flips
