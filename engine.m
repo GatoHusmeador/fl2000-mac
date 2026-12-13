@@ -544,6 +544,7 @@ static unsigned finish_stream(uint16_t *o, unsigned n) {
     for (unsigned i = 0; i < n / 4; i++) q[i] = (q[i] >> 32) | (q[i] << 32);
     return n * 2;
 }
+static int wait_ticks = 0, tk_waiting = 0, stall_counted = 0;   // FL_WAIT=<seconds>: on a stall, watch the chip this long before restarting the stream
 static int per_row = 0;                    // FL_ROWS=1: restart the run at every row (the vendor encoder runs on across rows)
 static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
     static uint16_t line[1920 + 8];
@@ -853,6 +854,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     compressed = format == FL_COMPRESSED || comp24;
     nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = depth_fixed ? depth_fixed : 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     if (getenv("FL_TOL")) tol_bits = atoi(getenv("FL_TOL"));
+    wait_ticks = getenv("FL_WAIT") ? atoi(getenv("FL_WAIT")) * 4 : 0;
     per_row = getenv("FL_ROWS") != NULL && atoi(getenv("FL_ROWS")) > 0;
     if (per_row && compressed) printf("compressed stream: every row starts a fresh run\n");
     if (depth_fixed) printf("fixed queue depth: %d frames in flight\n", depth_fixed);
@@ -1041,6 +1043,12 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
 // ---------------- watchdog ----------------
 static unsigned long tk_last = 0;
 static int tk_stalled = 0, tk_attempts = 0;
+static void log_chip_regs(const char *what) {
+    io_err = 0;
+    uint32_t a = fl_rd(0x8000), b = fl_rd(0x801C), c = fl_rd(R_PXCLK), d = fl_rd(R_ACLK);
+    printf("  %s: 0x8000=0x%08x 0x801C=0x%08x PXCLK=0x%08x ACLK=0x%08x%s\n", what, a, b, c, d, io_err ? " (register read failed)" : "");
+    io_err = 0;
+}
 
 
 // Night Shift is not applied through the gamma tables, so ask CoreBrightness. Returns per-channel gains (1 = no tint).
@@ -1241,13 +1249,26 @@ int fl_tick(void) {
     if (dev_gone) return -1;
     if (cap_dead) return -2;
     if (frames_done != tk_last) {
+        if (tk_waiting) { printf("  stall ended by itself after about %d ms with no restart\n", tk_stalled * 250); log_chip_regs("chip after recovery"); fflush(stdout); tk_waiting = 0; }
         if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
         tk_last = frames_done; tk_stalled = 0; tk_attempts = 0;
         return 0;
     }
     tk_stalled++;
+    if (wait_ticks && tk_stalled == 2 && !tk_attempts) {
+        stall_events++; tk_waiting = 1;
+        printf("  !! USB stall #%d; watching the chip for %d s before restarting\n", stall_events, wait_ticks / 4); dump_stalled(stall_events);
+        log_chip_regs("chip at stall"); fflush(stdout);
+        return 0;
+    }
+    if (tk_waiting && tk_stalled < 2 + wait_ticks) {
+        if ((tk_stalled - 2) % 4 == 0) { char w[48]; snprintf(w, sizeof w, "chip %d s into the stall", (tk_stalled - 2) / 4); log_chip_regs(w); fflush(stdout); }
+        return 0;
+    }
+    if (tk_waiting) { tk_waiting = 0; printf("  no recovery in %d s; restarting the stream\n", wait_ticks / 4); log_chip_regs("chip before restart"); stall_counted = 1; }
     if (tk_stalled >= 2 && (tk_stalled - 2) % 4 == 0 && tk_attempts < 8) {
-        if (!tk_attempts) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); }
+        if (!tk_attempts && !stall_counted) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); }
+        stall_counted = 0;
         tk_attempts++;
         io_err = 0;
         fl_upd(R_PXCLK, 1u << 12, 1u << 12);     // clear the line-buffer flags
