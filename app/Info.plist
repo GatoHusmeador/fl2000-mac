@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleName</key><string>FL2000 Display</string>
 	<key>CFBundleDisplayName</key><string>FL2000 Display</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key><string>com.gatohusmeador.fl2000display</string>
 	<key>CFBundleExecutable</key><string>FL2000Display</string>
 	<key>CFBundlePackageType</key><string>APPL</string>

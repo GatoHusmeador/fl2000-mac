@@ -113,17 +113,20 @@ static NSArray *kModes, *kColourTitles;
 - (void)refreshUI {
     dispatch_async(dispatch_get_main_queue(), ^{
         AppState st = self.state; NSString *msg = self.message;
-        NSString *line, *sym = @"display";
+        NSString *line, *sym = @"running";
         switch (st) {
             case StRunning:  line = [NSString stringWithFormat:@"Streaming %s", fl_current_mode()]; break;
             case StStarting: line = @"Starting…"; break;
-            case StWaiting:  line = @"Waiting for the adapter (plug it in)"; sym = @"display.trianglebadge.exclamationmark"; break;
-            case StDisabled: line = @"Off"; sym = @"display.slash"; break;
+            case StWaiting:  line = @"Waiting for the adapter (plug it in)"; sym = @"waiting"; break;
+            case StDisabled: line = @"Off"; sym = @"off"; break;
             case StSleeping: line = @"Paused while the Mac sleeps"; break;
-            case StError:    line = [@"Problem: " stringByAppendingString:msg ?: @""]; sym = @"exclamationmark.triangle"; break;
+            case StError:    line = [@"Problem: " stringByAppendingString:msg ?: @""]; sym = @"error"; break;
         }
         self.statusLine.title = line;
-        NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"FL2000 Display"];
+        // our own artwork (app/icons, drawn for this project); black-on-clear template so it follows light/dark mode
+        NSImage *img = [NSBundle.mainBundle imageForResource:[@"menu-" stringByAppendingString:sym]];
+        if (img) { img.template = YES; img.size = NSMakeSize(18, 18); img.accessibilityDescription = @"FL2000 Display"; }
+        else img = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:@"FL2000 Display"];
         self.item.button.image = img;
         self.enableItem.state = [self enabled] ? NSControlStateValueOn : NSControlStateValueOff;
         self.audioItem.state = [self audioOn] ? NSControlStateValueOn : NSControlStateValueOff;
