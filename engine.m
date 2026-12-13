@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <arm_neon.h>
@@ -189,6 +190,31 @@ static void audio_setup(const char *mode) {
     it_upd(0x04, 0x14, 0);                   // release the audio reset
     it_upd(0xE0, 0x0f, 0x01);                // enable I2S input 0
     it_upd(0xC1, 0x01, 0);                   // not muted
+}
+// Test aid (FL_AUDIO_SWEEP=1): cycle through input-format variants every 12 s so a listener can say which one sounds clean.
+static void *audio_sweep(void *arg) {
+    static const struct { const char *what; uint8_t e0, e1, clk; unsigned n; } v[] = {   // sweep 2: input choice and sample rate
+        { "reference (I2S pin 0, 48 kHz)", 0x01, 0x01, 0x15, 6144 },
+        { "S/PDIF input",                  0x11, 0x01, 0x15, 6144 },
+        { "S/PDIF input, I2S off",         0x10, 0x01, 0x15, 6144 },
+        { "I2S pin 1",                     0x02, 0x01, 0x15, 6144 },
+        { "I2S pin 2",                     0x04, 0x01, 0x15, 6144 },
+        { "I2S pin 3",                     0x08, 0x01, 0x15, 6144 },
+        { "N for 44.1 kHz",                0x01, 0x01, 0x15, 6272 },
+        { "N for 32 kHz",                  0x01, 0x01, 0x15, 4096 },
+        { "N for 96 kHz",                  0x01, 0x01, 0x15, 12288 },
+    };
+    int total = sizeof v / sizeof *v;
+    for (int i = 0; i < total; i++) {
+        it_upd(0x04, 0x14, 0x14);
+        it_wr(0x58, v[i].clk); it_wr(0xE0, v[i].e0 & 0xf0); it_wr(0xE1, v[i].e1);
+        it_wr_bank1(0x133, v[i].n & 0xff); it_wr_bank1(0x134, (v[i].n >> 8) & 0xff); it_wr_bank1(0x135, (v[i].n >> 16) & 0xf);
+        it_upd(0x04, 0x14, 0); it_upd(0xE0, 0x0f, v[i].e0 & 0x0f);
+        time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+        printf("audio sweep %d/%d at %02d:%02d:%02d: %s\n", i + 1, total, tm.tm_hour, tm.tm_min, tm.tm_sec, v[i].what); fflush(stdout);
+        sleep(12);
+    }
+    return NULL;
 }
 static void audio_report(void) {
     uint32_t cts = (it_rd_bank1(0x1A2) << 12) | (it_rd_bank1(0x1A1) << 4) | (it_rd_bank1(0x1A0) >> 4);
@@ -975,6 +1001,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (io_err) FAIL("USB register access failed");
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
+    if (getenv("FL_NOEDID")) { edid.valid = 0; printf("FL_NOEDID: using a generic monitor identity\n"); }
     set_pll(&modepll);
     fl_wr(R_HS1, (m.hd << 16) | m.ht);
     fl_wr(R_HS2, ((m.hse - m.hss) << 16) | (m.ht - m.hss + 1));
@@ -1028,7 +1055,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     it_upd(0x0F, 1u << 4, 0);
     it_upd(0xC1, 0x01, 0);
     it_wr(0xC6, 0x03);
-    if (audio_on) { audio_setup(m.name); usleep(1500000); audio_report(); }
+    if (audio_on) { audio_setup(m.name); usleep(1500000); audio_report(); if (getenv("FL_AUDIO_SWEEP")) { pthread_t th; pthread_create(&th, NULL, audio_sweep, NULL); pthread_detach(th); } }
     if (io_err) FAIL("USB register access failed (bridge setup)");
     printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
 
