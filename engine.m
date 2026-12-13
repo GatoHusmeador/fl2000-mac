@@ -190,6 +190,7 @@ static const struct mode modes[] = {
     {"720p", 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 1, 1},
     {"1080p", 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},
     {"480p", 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0, 0},
+    {"800x600", 40000, 800, 840, 968, 1056, 600, 601, 605, 628, 1, 1},      // VESA SVGA 60 Hz: the size the vendor driver gives a USB 2.0 link
 };
 
 static int mode_calc(struct mode *m, struct pll *p) {
@@ -521,8 +522,7 @@ static int level = 0;
 // 5 bits, so band edges are staggered between lines while horizontal runs stay intact.
 static int row_dither = 1;
 static const uint8_t row_nudge[4] = {0, 4, 2, 6};
-#define SIZE_HIGH 2000000u
-#define SIZE_LOW   900000u
+static unsigned size_high = 2000000u, size_low = 900000u;   // 16-bit compressed: frame size above/below which the next frames get a coarser/finer level (FL_CAP=<bytes> sets the high mark; the low mark is 0.8x, like the vendor's)
 
 static inline unsigned put_run(uint16_t *o, unsigned n, uint16_t px, unsigned len) {
     while (len) {
@@ -587,8 +587,8 @@ static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
     }
     if (run) n = put_run_end(o, n, first, run);
     unsigned size = finish_stream(o, n);
-    if (size > SIZE_HIGH && level < 3) level++;
-    else if (size < SIZE_LOW && level > 0) level--;
+    if (size > size_high && level < 3) level++;
+    else if (size < size_low && level > 0) level--;
     return size;
 }
 
@@ -633,6 +633,16 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
         x = 0;
         if (per_row && run) { n = put_run24(dst, n, first, run); run = 0; }  // experiment: every row starts a fresh run
         if (lit_only) {                                                      // experiment: 1 = only literal units; 2 = every literal followed by a repeat count of 1 (same bytes, all runs)
+            if (lit_only == 3) {                                             // 3 = literals, plus one long run (500-1500 px) on 4 rows per frame, at moving positions
+                static unsigned frame_no = 0; if (y == 0) frame_no++;
+                unsigned i = 0, run_at = W + 1, L = 0;
+                if (y % 270 == frame_no % 270) { L = 500 + (frame_no * 37 + y) % 1001; run_at = (frame_no * 61 + y * 7) % (W - L - 1); }
+                while (i < W) {
+                    uint32_t px = line[i]; dst[n++] = px & 0xff; dst[n++] = (px >> 8) & 0xff; dst[n++] = ((px >> 17) & 0x7f) | 0x80;
+                    if (i == run_at) { dst[n++] = L & 0xff; dst[n++] = (L >> 8) & 0xff; dst[n++] = (L >> 16) & 0x7f; i += L + 1; } else i++;
+                }
+                continue;
+            }
             for (unsigned i = 0; i < W; i += (lit_only == 2 ? 2 : 1)) {
                 uint32_t px = line[i]; dst[n++] = px & 0xff; dst[n++] = (px >> 8) & 0xff; dst[n++] = ((px >> 17) & 0x7f) | 0x80;
                 if (lit_only == 2) { dst[n++] = 1; dst[n++] = 0; dst[n++] = 0; }
@@ -863,6 +873,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = depth_fixed ? depth_fixed : 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     if (getenv("FL_TOL")) tol_bits = atoi(getenv("FL_TOL"));
     wait_ticks = getenv("FL_WAIT") ? atoi(getenv("FL_WAIT")) * 4 : 0;
+    if (getenv("FL_CAP")) { size_high = (unsigned)atoi(getenv("FL_CAP")); size_low = size_high / 5 * 4; printf("16-bit compressed size cap: %u bytes\n", size_high); }
     lit_only = getenv("FL_LITERAL") ? atoi(getenv("FL_LITERAL")) : 0;
     if (lit_only && compressed) printf("compressed stream: literal units only (no runs)\n");
     per_row = getenv("FL_ROWS") != NULL && atoi(getenv("FL_ROWS")) > 0;
@@ -990,7 +1001,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         vs.hiDPI = 0;
         NSMutableArray *ml = [NSMutableArray arrayWithObject:[[CGVirtualDisplayMode alloc] initWithWidth:vw height:vh refreshRate:60]];
         for (unsigned k = 0; k < sizeof modes / sizeof *modes; k++)           // the other modes, chosen in macOS Displays settings
-            if (modes[k].hd != vw || modes[k].vd != vh) [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:modes[k].hd height:modes[k].vd refreshRate:60]];
+            if ((modes[k].hd != vw || modes[k].vd != vh) && strcmp(modes[k].name, "800x600")) [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:modes[k].hd height:modes[k].vd refreshRate:60]];
         vs.modes = ml;
         vok = vd && [vd applySettings:vs];
         vdisplay = vd;

@@ -8,23 +8,28 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Status: beta (0.4.0).** Proven on one adapter and one Mac and used daily, but **an occasional flicker remains**
-> (roughly one brief late frame a minute while the screen is busy; see [Still being worked on](#still-being-worked-on)).
+> **Status: beta (0.4.1).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
+> our USB library's thread being scheduled late and is fixed in 0.4.1 (see [Still being worked on](#still-being-worked-on)).
 > Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
 ## Still being worked on
 
 This is the honest list of what is not finished, so you know what to expect:
 
-- **Occasional flicker.** Late frames are logged and classified. About 60 to 90 an hour while the screen is in use, and
-  almost all of them are "bus-side": the USB queue was full, meaning the link, hub or chip was slow to take data, not our
-  threads. Windows on the same hardware was *mostly* stable, not perfect. We are measuring where the delay comes from.
+- **Flicker (mostly fixed in 0.4.1).** Earlier builds logged 60 to 90 late frames an hour and called them "bus-side".
+  Most were in fact our USB library's event thread being woken late by macOS. Giving that thread real-time scheduling
+  (on by default) removed them in A/B tests: 0 late events in 4 x 10 minutes with it, 124 without; a 60-minute run with
+  the CPU and GPU saturated, and a 60-minute run at queue depth 3, were also clean. Long-term use, sleep/wake and
+  fullscreen video still need more testing. Windows on the same hardware was *mostly* stable, not perfect.
 - **Chip event reports (new, unproven).** The chip reports events on a 1-byte interrupt endpoint (0x83, interface 2);
   the Windows driver treats one as a "frame error". The app now listens and logs each one next to the late-frame lines.
   What the byte values mean is not known yet.
-- **Compressed 24-bit (experimental, hidden).** It saves two thirds of the bandwidth but in a trial produced
-  intermittent stalls (the chip stopped taking data, about one every minute or two) that raw 24-bit never showed, and
-  it uses 3 to 4 times the CPU. Not the default. We do not yet know if compression helps flicker once the stalls are fixed.
+- **Compressed 24-bit (experimental, hidden, not recommended).** On a USB 3 link raw 24-bit is stable and compression
+  gains nothing. Compressed streams sometimes make the chip stop taking data mid-frame (it still answers control
+  requests; only restarting the stream recovers it). The vendor's own Windows driver with compression switched on shows
+  the same stalls (about 2 seconds each), so this looks like a chip-side problem, not just our encoder. Test streams
+  made only of literals, or only of short runs, ran 40 minutes clean, so it depends on the picture content; how often
+  it happens varies from session to session. Compression stays off by default.
 - **GPU encoding for the compressed formats** (the raw formats are already converted on the GPU; see below).
 - **Sleep/wake:** after a long sleep the extra display once did not come back on its own.
 - **Not done yet:** more EDID modes, DDC/CI input switching, other FL2000 variants.
@@ -127,9 +132,11 @@ the ordinary jitter, which suggests it is not simply a shortage of bandwidth.
 - The compressed formats are lossy or limited (15-bit, or 8-8-7 bits for compressed 24-bit) and can show banding.
 - Only 1080p, 720p and 640x480 at 60 Hz; the monitor's other EDID modes are not offered. No HiDPI/Retina scaled modes.
 - The extra display only exists while a user is logged in; it does not appear on the login screen.
-- **No audio.** Output is DVI signalling (no HDMI infoframes). The adapter appears to have no audio path at all: it exposes no
-  audio interface, the open Linux driver has no audio registers, and the vendor's Windows driver only sets up the HDMI chip's
-  audio block without feeding it. Send sound to the Mac's own output or another device.
+- **No audio yet.** Output is DVI signalling (no HDMI infoframes), so nothing is carried on the HDMI cable. The adapter
+  does appear to contain a separate USB audio chip (it shows up on the Mac as an audio output named "HZD100", and
+  vanishes with the adapter's USB cable) that feeds the HDMI chip, and the vendor's Windows driver sets the HDMI chip up
+  for audio. Switching our output to HDMI mode with audio is being worked on and is untested. For now send sound to the
+  Mac's own output or another device.
 - Night Shift colour is an approximation (black-body curve scaled by its strength); f.lux uses the gamma table it sets.
 
 **Hardware and software**
