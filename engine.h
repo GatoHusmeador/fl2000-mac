@@ -11,7 +11,7 @@ int fl_present(void);
 // Wire formats. Compressed uses the chip's run-length decoder (15-bit colour) and needs far
 // less USB bandwidth than the raw formats.
 enum fl_format { FL_COMPRESSED = 0, FL_RGB565_DITHER, FL_RGB565, FL_RGB888, FL_COMPRESSED24,
-                FL_AUTO };   // FL_AUTO: like the Windows driver, plain 24-bit on a USB 3 link, compressed on USB 2
+                FL_AUTO };   // FL_AUTO: plain 24-bit on a USB 3 link, compressed on USB 2
 
 // 0 = short queue, 1 = deep queue (fewer flickers, about 30 ms more lag), 2 = adaptive: starts at 5 frames, deepens the
 // moment a frame is late and relaxes after 90 quiet seconds. Takes effect at the next fl_start().

@@ -90,7 +90,7 @@ static uint32_t i2c_dword(int read, unsigned off, uint32_t data) {
     if (!(st & SC_DONE) || (st & SC_STATUS)) { fprintf(stderr, "i2c off 0x%02x failed, status 0x%08x\n", off, st); io_err = 1; return 0; }
     return read ? fl_rd(R_I2C_RD) : 0;
 }
-// The adapter carries a small USB drive with its installers. Windows never gives it a driver; macOS mounts it, so eject it.
+// The adapter carries a small USB drive with its installers. macOS mounts it, so eject it.
 static NSData *run_tool(NSArray *args) {
     NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = args;
     NSPipe *p = [NSPipe pipe]; t.standardOutput = p; t.standardError = [NSPipe pipe];
@@ -106,8 +106,30 @@ static void hide_drive(void) {
     printf("adapter's installer drive: %s\n", run_tool(@[@"eject", i[@"DeviceIdentifier"]]) ? "ejected" : "could not eject"); fflush(stdout);
 }
 
-// ---------------- EDID: the monitor's identity block, read through the adapter like the Windows driver ----------------
+// ---------------- EDID: the monitor's identity block, read through the adapter ----------------
 static struct { int valid; char name[16]; unsigned vendor, product, serial, mm_w, mm_h, pref_w, pref_h; double prim[8]; } edid;
+// Experiment (FL_DDC_PROBE): read-only DDC/CI query, VCP 0x60 (current input), to the monitor at 0x37 through the bridge.
+// Sends the request as a register write (offset 0x51 = DDC/CI host address, then 0x82 0x01 0x60 checksum), then reads back.
+static void ddc_probe(void) {
+    uint8_t req[4] = {0x82, 0x01, 0x60, 0}; uint8_t cs = 0x6E ^ 0x51;
+    for (int i = 0; i < 3; i++) cs ^= req[i];
+    req[3] = cs;
+    uint32_t d = req[0] | req[1] << 8 | req[2] << 16 | (uint32_t)req[3] << 24;
+    fl_wr(R_I2C_WR, d);
+    fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x37 | (0u << 7) | (0x51u << 8));
+    uint32_t st = 0;
+    for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
+    printf("ddc probe: write status 0x%08x (done %d, error %d)\n", st, !!(st & SC_DONE), !!(st & SC_STATUS));
+    usleep(60000);
+    for (unsigned off = 0; off < 12 && !io_err; off += 4) {
+        fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x37 | (1u << 7) | (off << 8));
+        st = 0;
+        for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
+        uint32_t v = (st & SC_DONE) && !(st & SC_STATUS) ? fl_rd(R_I2C_RD) : 0;
+        printf("ddc probe: read off %u status 0x%08x data %02x %02x %02x %02x\n", off, st,
+               v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
+    }
+}
 static int ddc_dword(unsigned off, uint32_t *out) {
     fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x50 | (1u << 7) | (off << 8));
     uint32_t st = 0;
@@ -158,7 +180,7 @@ static void it_upd(unsigned reg, uint8_t mask, uint8_t val) {
 // ---------------- HDMI mode and audio (experimental, off unless asked) ----------------
 // The adapter carries a separate USB audio chip (HZD100) wired to the IT66121's I2S input. Our normal output is DVI (no
 // infoframes), so nothing reaches the HDMI cable. This switches the bridge to HDMI signalling and sets up 48 kHz stereo
-// I2S with an external 256fs clock, following the open Linux IT66121 driver and what the vendor's Windows driver writes.
+// I2S with an external 256fs clock, following the open Linux IT66121 driver.
 static int audio_on = 0;
 void fl_set_audio(int on) { audio_on = on; }
 static void it_wr_bank1(unsigned reg, uint8_t v) { it_upd(0x0F, 1, 1); it_wr(reg & 0xff, v); it_upd(0x0F, 1, 0); }
@@ -268,7 +290,7 @@ static const struct mode modes[] = {
     {"720p", 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 1, 1},
     {"1080p", 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},
     {"480p", 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0, 0},
-    {"800x600", 40000, 800, 840, 968, 1056, 600, 601, 605, 628, 1, 1},      // VESA SVGA 60 Hz: the size the vendor driver gives a USB 2.0 link
+    {"800x600", 40000, 800, 840, 968, 1056, 600, 601, 605, 628, 1, 1},      // VESA SVGA 60 Hz: the size used for a USB 2.0 link
     {"1080p30", 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},   // CEA 1080p30: half the pixel clock of 1080p60 (test only)
 };
 
@@ -374,8 +396,7 @@ static pthread_t events_thread;
 static int acquire_latest(void) { pthread_mutex_lock(&mu); int b = latest; users[b]++; pthread_mutex_unlock(&mu); return b; }
 static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mutex_unlock(&mu); }
 
-// The chip reports events on a 1-byte interrupt endpoint (0x83 on interface 2); the Windows driver treats one of them as a
-// "frame error". Read it and log it so each late frame can be matched with what the chip itself says. Optional: no
+// The chip reports events on a 1-byte interrupt endpoint (0x83 on interface 2). Read it and log it so each late frame can be matched with what the chip itself says. Optional: no
 // interface 2 just means no chip reports.
 #define EP_INT 0x83
 struct chip_ev { uint64_t at; uint8_t byte; };
@@ -610,7 +631,7 @@ static inline unsigned put_run(uint16_t *o, unsigned n, uint16_t px, unsigned le
     }
     return n;
 }
-// The vendor always ends the stream on a literal pixel (count = run - 2, then one more literal).
+// The stream always ends on a literal pixel (count = run - 2, then one more literal).
 static inline unsigned put_run_end(uint16_t *o, unsigned n, uint16_t px, unsigned len) {
     if (len < 2) return put_run(o, n, px, len);
     n = put_run(o, n, px, len - 1);
@@ -625,7 +646,7 @@ static unsigned finish_stream(uint16_t *o, unsigned n) {
 }
 static int wait_ticks = 0, tk_waiting = 0, stall_counted = 0;   // FL_WAIT=<seconds>: on a stall, watch the chip this long before restarting the stream
 static int lit_only = 0;                  // FL_LITERAL=1: compressed stream with every pixel as a literal (no runs): same bytes as raw, but through the chip's decompressor
-static int per_row = 0;                    // FL_ROWS=1: restart the run at every row (the vendor encoder runs on across rows)
+static int per_row = 0;                    // FL_ROWS=1: restart the run at every row (runs continue across rows)
 static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
     static uint16_t line[1920 + 8];
     uint16_t *o = (uint16_t *)dst;
@@ -1004,7 +1025,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (io_err) FAIL("USB register access failed");
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
-    if (getenv("FL_EDID_SERIAL")) edid.serial = (unsigned)strtoul(getenv("FL_EDID_SERIAL"), NULL, 0);
+    if (getenv("FL_DDC_PROBE")) { ddc_probe(); FAIL("DDC probe finished; nothing was streamed"); }
+    if (getenv("FL_EDID_SERIAL"))edid.serial = (unsigned)strtoul(getenv("FL_EDID_SERIAL"), NULL, 0);
     if (getenv("FL_EDID_NOSIZE")) edid.mm_w = edid.mm_h = 0;
     if (getenv("FL_EDID_VENDOR")) edid.vendor = (unsigned)strtoul(getenv("FL_EDID_VENDOR"), NULL, 0);
     if (getenv("FL_EDID_NONAME")) edid.name[0] = 0;
