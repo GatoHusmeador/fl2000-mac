@@ -33,7 +33,7 @@ This is the honest list of what is not finished, so you know what to expect:
   in 30 minutes and at 30 Hz 3 times, so halving the pixel clock did not stop it. Single-bit changes to the pixel clock
   register made no visible difference in short tests. Compression stays off by default.
 - **GPU encoding for the compressed formats** (the raw formats are already converted on the GPU; see below).
-- **Sleep/wake:** the freeze fixed after 0.4.3 is untested through a full sleep. See Known limitations for what to expect.
+- **Sleep/wake:** the freeze seen in 0.4.3 is fixed in 0.4.4; so far tested through one overnight sleep.
 - **Not done yet:** DDC/CI input switching, other FL2000 variants.
 
 ## Updates
@@ -161,8 +161,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
   the adapter's USB cable, wait a few seconds, and plug it back in. A plain app restart did not fix it in our tests.
 - The extra display appears only after you unlock the Mac, because macOS does not create it on the lock screen.
 - Every update, and every rebuild, resets the Screen Recording permission, so you allow it again afterwards.
-- A freeze after sleep/wake, where the menu-bar icon disappears and the screen stays black, was fixed after 0.4.3 and
-  is not yet in a release. Open at login is implemented but not properly tested.
+- 0.4.3 and earlier can freeze after sleep/wake (the menu-bar icon disappears and the screen stays black). Fixed in
+  0.4.4. Open at login is implemented but not properly tested.
 - A monitor that mirrors from another monitor's DisplayPort-out will keep showing that input; select the HDMI input
   on the monitor or unplug the daisy-chain cable.
 - The program writes adapter registers. It never writes the EEPROM or touches HDCP. It reads the EDID over the chip's DDC
@@ -170,8 +170,10 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Planned
 
-- **DDC/CI input switching**, so the app can tell a daisy-chained monitor to show its HDMI input. Read-only probe first.
-- **USB 2.0:** a fast stall watchdog (100–300 ms instead of about 2 s), and a test on a USB 2.0 hub.
+- **DDC/CI input switching**, so the app can tell a daisy-chained monitor to show its HDMI input. Blocked: no way found
+  yet to do it through this adapter (see issue #2).
+- **Less mouse lag:** start with a shorter frame queue (issue #17).
+- **USB 2.0:** a test on a USB 2.0 hub.
 - **Compressed stalls:** test whether limiting run lengths removes them, then capture and replay a stalling frame to find
   the trigger. A watchdog ships regardless.
 - **GPU encoding** for the compressed formats, for USB 2.0.
