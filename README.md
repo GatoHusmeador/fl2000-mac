@@ -8,7 +8,7 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Status: beta (0.4.3).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
+> **Status: beta (0.4.4).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
 > our USB library's thread being scheduled late and is fixed in 0.4.1 (see [Still being worked on](#still-being-worked-on)).
 > Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
@@ -96,7 +96,9 @@ Quit the app first; only one program can hold the adapter. Debug variables: `FL_
 
 ## How it works
 
-1. Brings up the FL2000 (PLL, timing, scan-out) and its IT66121 HDMI bridge over the FL2000's I2C passthrough, using libusb.
+1. Brings up the FL2000 (PLL, timing, scan-out) and its IT66121 HDMI bridge over the FL2000's I2C passthrough, using libusb. Raw frames are sent through
+   Apple's IOUSBHost, whose buffers are mapped for USB once instead of on every send (about 3% of a core less than libusb on an M1);
+   compressed formats use libusb (`defaults write com.gatohusmeador.fl2000display iousb -bool NO` puts raw ones back on it too).
 2. Reads the monitor's EDID through the adapter and creates a virtual display with the private `CGVirtualDisplay` API,
    carrying the monitor's identity, and forces it to the chosen resolution.
 3. Captures it with ScreenCaptureKit, converts the frames and streams them over the adapter's bulk endpoint. The raw
@@ -174,7 +176,6 @@ but did not remove it: on Windows it is mostly stable, not perfect.
   the trigger. A watchdog ships regardless.
 - **GPU encoding** for the compressed formats, for USB 2.0.
 - **Updates:** an end-to-end test of Install Update, with the next release as the test.
-- **Logging:** write sleep and wake events to the log, so gaps are easy to read.
 - Work out what the chip's interrupt reports mean, and use them to react (for example step down to 16-bit when the
   link keeps starving the chip).
 - Idle optimisation; other FL2000 variants and multiple adapters.
