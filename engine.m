@@ -108,12 +108,13 @@ static void hide_drive(void) {
 static struct { int valid; char name[16]; unsigned vendor, product, serial, mm_w, mm_h, pref_w, pref_h; double prim[8]; } edid;
 // Experiment (FL_DDC_PROBE): read-only DDC/CI query, VCP 0x60 (current input), to the monitor at 0x37 through the bridge.
 // Sends the request as a register write (offset 0x51 = DDC/CI host address, then 0x82 0x01 0x60 checksum), then reads back.
-// Write the DDC command byte (0x15) without touching the status and FIFO bytes around it (read, merge, write back).
+static int ddc37_dword(unsigned off, uint32_t *out);
+// Write the DDC command byte (0x15) in the bridge's DDC block.
 static void ddc_cmd(uint8_t cmd) {
-    uint32_t v = i2c_dword(1, 0x14, 0);
-    v = (v & 0xffff00ffu) | ((uint32_t)cmd << 8);
-    i2c_dword(0, 0x14, v);
+    i2c_dword(0, 0x14, (uint32_t)cmd << 8);             // segment 0 in byte 0x14, command in byte 0x15
 }
+// Bridge register read at any offset: the engine reads aligned dwords, so take the byte out of the aligned one.
+static uint8_t ddc_rd(unsigned reg) { return (i2c_dword(1, reg & ~3u, 0) >> ((reg & 3) * 8)) & 0xff; }
 static void ddc_probe(void) {
     uint8_t req[4] = {0x82, 0x01, 0x60, 0}; uint8_t cs = 0x6E ^ 0x51;
     for (int i = 0; i < 3; i++) cs ^= req[i];
@@ -137,14 +138,35 @@ static void ddc_probe(void) {
         i2c_dword(0, 0x10, 0x01 | (hdr << 8) | (0x00u << 16) | (11u << 24));
         ddc_cmd(0x03);                                      // segment 0, EDID_READ (command 0x3)
         uint32_t bst = 0;
-        for (int i = 0; i < 40 && !io_err; i++) { usleep(5000); bst = i2c_dword(1, 0x16, 0) & 0xff; if (bst & 0x80) break; }
+        for (int i = 0; i < 40 && !io_err; i++) { usleep(5000); bst = ddc_rd(0x16); if (bst & 0x80) break; }
         printf("ddc probe: try %u: status 0x%02x (done %d, nack %d, bus wait %d, arb lost %d, fifo valid %d)\n", t, bst,
                !!(bst & 0x80), !!(bst & 0x20), !!(bst & 0x10), !!(bst & 0x08), !!(bst & 0x01));
-        for (int k = 0; k < 3 && !io_err; k++) {
-            uint32_t v = i2c_dword(1, 0x17, 0);
-            printf("ddc probe: try %u fifo %d: %02x %02x %02x %02x\n", t, k, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
-        }
+        for (int k = 0; k < 3 && !io_err; k++)
+            printf("ddc probe: try %u fifo %d: %02x\n", t, k, ddc_rd(0x17));
     }
+    // Direct path (the one read_edid uses): read 0x37 at offset 0x51 through the FL2000 engine, 50 ms after the write.
+    usleep(50000);
+    {   // NACK check: an address with nothing on it should report an error in the status bits.
+        fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x3A | (1u << 7));
+        uint32_t st = 0;
+        for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
+        printf("ddc probe: empty address 0x3A: status 0x%08x (done %d, error bits 0x%x)\n", st, !!(st & SC_DONE), (st >> 24) & 0xf);
+    }
+    for (int k = 0; k < 2 && !io_err; k++) {
+        uint32_t v = 0;
+        int ok = ddc37_dword(0x51, &v);
+        printf("ddc probe: direct 0x37 read %d: %s %02x %02x %02x %02x\n", k, ok ? "failed" : "ok",
+               v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
+        usleep(50000);
+    }
+}
+static int ddc37_dword(unsigned off, uint32_t *out) {
+    fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x37 | (1u << 7) | (off << 8));
+    uint32_t st = 0;
+    for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
+    if (io_err || !(st & SC_DONE) || (st & SC_STATUS)) return -1;
+    *out = fl_rd(R_I2C_RD);
+    return 0;
 }
 static int ddc_dword(unsigned off, uint32_t *out) {
     fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x50 | (1u << 7) | (off << 8));
