@@ -292,7 +292,9 @@ static void failAlert(NSString *what, NSString *why) {
 }
 
 - (void)willSleep:(NSNotification *)n {
-    dispatch_sync(self.q, ^{
+    // Async, not sync: the main thread must never wait on the engine queue. The engine can be inside fl_start,
+    // which waits on the main thread, so a sync wait here deadlocks both.
+    dispatch_async(self.q, ^{
         self.sleeping = YES;
         if (self.state == StRunning) fl_stop();
         self.state = StSleeping; [self refreshUI];
