@@ -1,7 +1,7 @@
 // FL2000 engine: bring-up of an FL2000 + IT66121 adapter, a virtual display, ScreenCaptureKit
 // capture and libusb streaming. See engine.h.
 //
-// Released under GPL-2.0 (see LICENSE). Thanks to github.com/klogg/fl2000_drm (GPL-2.0).
+// Released under GPL-2.0 (see LICENSE). Thanks to github.com/FrescoLogic/FL2000 and github.com/klogg/fl2000_drm (both GPL-2.0).
 // No code or binaries from the vendor's drivers are used or included.
 //
 // Never touches: 0x8000 (read-to-clear status), the SPI/EEPROM bits in CTRL2 (0x8064) and
@@ -118,19 +118,22 @@ static void ddc_probe(void) {
     uint32_t st = 0;
     for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
     printf("ddc probe: write status 0x%08x (done %d, error %d)\n", st, !!(st & SC_DONE), !!(st & SC_STATUS));
-    // Variants: the control bits sent with the read (the offset phase may be selected by one of them).
-    static const uint32_t masks[] = {SC_DETECT_BITS, 1u << 28, 1u << 30, 0};
-    for (unsigned m = 0; m < 4 && !io_err; m++) {
-            usleep(200000);
-            for (unsigned off = 0; off < 12 && !io_err; off += 4) {
-                fl_wr(R_I2C_SC, masks[m] | 0x37 | (1u << 7) | (off << 8));
-                st = 0;
-                for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
-                uint32_t v = (st & SC_DONE) && !(st & SC_STATUS) ? fl_rd(R_I2C_RD) : 0;
-                printf("ddc probe: control 0x%08x, off %u: status 0x%08x data %02x %02x %02x %02x\n",
-                       masks[m], off, st, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
-            }
+    // Read the reply through the bridge's own DDC master (IT66121 registers 0x10-0x17, as the Linux driver uses them):
+    // host control, header 0x6E (address 0x37, write form), offset 0, 11 bytes, BURST_READ (command 0), then the FIFO.
+    static const uint8_t cmds[] = {0x00, 0x03};            // 0 = BURST_READ, 3 = EDID_READ (the driver's trigger)
+    for (unsigned c = 0; c < 2 && !io_err; c++) {
+        i2c_dword(0, 0x10, 0x01 | (0x6Eu << 8) | (0x00u << 16) | (11u << 24));
+        i2c_dword(0, 0x14, (uint32_t)cmds[c] << 8);         // segment 0; command in 0x15
+        uint32_t bst = 0;
+        for (int i = 0; i < 40 && !io_err; i++) { usleep(5000); bst = i2c_dword(1, 0x16, 0) & 0xff; if (bst & 0x80) break; }
+        printf("ddc probe: command 0x%02x: status 0x%02x (done %d, nack %d, bus wait %d, arb lost %d, fifo valid %d)\n",
+               cmds[c], bst, !!(bst & 0x80), !!(bst & 0x20), !!(bst & 0x10), !!(bst & 0x08), !!(bst & 0x01));
+        for (int k = 0; k < 2 && !io_err; k++) {
+            uint32_t v = i2c_dword(1, 0x17, 0);
+            printf("ddc probe: command 0x%02x fifo %d: %02x %02x %02x %02x\n", cmds[c], k, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
         }
+        i2c_dword(0, 0x14, 0x09u << 8);                    // FIFO clear before the next try
+    }
 }
 static int ddc_dword(unsigned off, uint32_t *out) {
     fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x50 | (1u << 7) | (off << 8));

@@ -183,7 +183,9 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 ## Credits and licence
 
 Released under **GPL-2.0** (see `LICENSE`). No code or binaries from the vendor's drivers are included.
-Thanks to [klogg/fl2000_drm](https://github.com/klogg/fl2000_drm) (GPL-2.0), an open-source driver for the same adapter.
+Thanks to [Fresco Logic's FL2000 repository](https://github.com/FrescoLogic/FL2000) (GPL-2.0), the manufacturer's open-source
+driver for this adapter, and to [klogg/fl2000_drm](https://github.com/klogg/fl2000_drm) (GPL-2.0), another open-source driver
+for it. Neither is affiliated with this project.
 
 The app bundle you build includes a copy of [libusb](https://libusb.info) (LGPL-2.1).
 
