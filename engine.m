@@ -116,6 +116,69 @@ static void ddc_cmd(uint8_t cmd) {
 }
 // Bridge register read at any offset: the engine reads aligned dwords, so take the byte out of the aligned one.
 static uint8_t ddc_rd(unsigned reg) { return (i2c_dword(1, reg & ~3u, 0) >> ((reg & 3) * 8)) & 0xff; }
+// Experiment (FL_DDC_SOFT): drive the bridge's DDC pins by hand (0x10 bits 3..1) and read the wire levels (0x15 bits 7,6).
+// Our own I2C master, so there is a real acknowledge bit and messages of any length. Read-only towards the monitor.
+static void sw_set(int scl, int sda) { i2c_dword(0, 0x10, 0x91u | 0x08u | (scl ? 4u : 0) | (sda ? 2u : 0)); }
+static int sw_sda(void) { return !!(ddc_rd(0x15) & 0x80); }
+static int sw_scl(void) { return !!(ddc_rd(0x15) & 0x40); }
+static void sw_clock_up(int sda) { sw_set(1, sda); for (int i = 0; i < 20 && !io_err && !sw_scl(); i++) usleep(2000); }
+static void sw_start(void) { sw_set(0, 1); sw_clock_up(1); sw_set(1, 0); sw_set(0, 0); }
+static void sw_stop(void) { sw_set(0, 0); sw_clock_up(0); sw_set(1, 1); }
+static int sw_write(uint8_t v) {                                   // returns 1 if the device acknowledged
+    for (int i = 7; i >= 0; i--) { int b = (v >> i) & 1; sw_set(0, b); sw_clock_up(b); sw_set(0, b); }
+    sw_set(0, 1); sw_clock_up(1); int ack = !sw_sda(); sw_set(0, 1);
+    return ack;
+}
+static uint8_t sw_read(int more) {
+    uint8_t v = 0; sw_set(0, 1);
+    for (int i = 0; i < 8; i++) { sw_clock_up(1); v = (uint8_t)((v << 1) | sw_sda()); sw_set(0, 1); }
+    sw_set(0, !more); sw_clock_up(!more); sw_set(0, !more);
+    return v;
+}
+static void sw_print(const char *what, const uint8_t *b, int n) {
+    printf("ddc soft: %s:", what); for (int i = 0; i < n; i++) printf(" %02x", b[i]); printf("\n"); fflush(stdout);
+}
+static void soft_ddc(void) {
+    uint32_t saved = i2c_dword(1, 0x10, 0);
+    printf("ddc soft: saved 0x10..0x13 = %08x\n", saved);
+    static const int lv[][2] = {{1, 1}, {1, 0}, {1, 1}, {0, 1}, {1, 1}};
+    int good = 1;
+    for (int i = 0; i < 5 && good && !io_err; i++) {                // step 1: do the wire levels follow what we drive?
+        sw_set(lv[i][0], lv[i][1]);
+        int c = sw_scl(), d = sw_sda();
+        printf("ddc soft: drive SCL %d SDA %d -> wires SCL %d SDA %d, 0x10..0x13 = %08x, 0x14..0x17 = %08x%s\n", lv[i][0], lv[i][1], c, d,
+               i2c_dword(1, 0x10, 0), i2c_dword(1, 0x14, 0), io_err ? " (USB/I2C error)" : ""); fflush(stdout);
+        static int bad; if (io_err || c != lv[i][0] || d != lv[i][1]) bad = 1;
+        if (i == 4) good = !bad;
+    }
+    if (good) {                                                     // step 2: EDID header by hand, a known answer
+        uint8_t b[8] = {0};
+        sw_start(); int a1 = sw_write(0xA0), a2 = sw_write(0x00); sw_start(); int a3 = sw_write(0xA1);
+        if (a1 && a3) for (int i = 0; i < 8; i++) b[i] = sw_read(i < 7);
+        sw_stop();
+        printf("ddc soft: 0x50 acknowledged: write %d, offset %d, read %d\n", a1, a2, a3);
+        sw_print("0x50 bytes", b, 8);
+        good = a1 && a3 && b[0] == 0 && b[1] == 0xff && b[7] == 0;
+    }
+    if (good) {                                                     // step 3: DDC/CI Get VCP 0x60 (current input)
+        const uint8_t msg[] = {0x51, 0x82, 0x01, 0x60};
+        uint8_t cs = 0x6E, r[11] = {0};
+        sw_start(); int ack = sw_write(0x6E);
+        printf("ddc soft: 0x37 write address acknowledged: %d\n", ack);
+        for (int i = 0; i < 4 && ack; i++) { ack = sw_write(msg[i]); cs ^= msg[i]; }
+        if (ack) ack = sw_write(cs);
+        sw_stop();
+        printf("ddc soft: whole request acknowledged: %d\n", ack);
+        usleep(60000);
+        sw_start(); int ra = sw_write(0x6F);
+        if (ra) for (int i = 0; i < 11; i++) r[i] = sw_read(i < 10);
+        sw_stop();
+        printf("ddc soft: 0x37 read address acknowledged: %d\n", ra);
+        sw_print("0x37 reply", r, 11);
+    }
+    i2c_dword(0, 0x10, saved);                                      // hand the pins back
+    printf("ddc soft: restored%s\n", io_err ? " (USB/I2C errors seen)" : "");
+}
 static void ddc_probe(void) {
     uint8_t req[4] = {0x82, 0x01, 0x60, 0}; uint8_t cs = 0x6E ^ 0x51;
     for (int i = 0; i < 3; i++) cs ^= req[i];
@@ -1148,6 +1211,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
     if (getenv("FL_DDC_PROBE")) { ddc_probe(); FAIL("DDC probe finished; nothing was streamed"); }
+    if (getenv("FL_DDC_SOFT")) { soft_ddc(); FAIL("DDC soft test finished; nothing was streamed"); }
     build_modes();
     if (getenv("FL_LISTMODES")) {
         for (int i = 0; i < navail; i++) printf("mode %-14s %ux%u @ %u Hz, %u kHz\n", avail[i].name, avail[i].hd, avail[i].vd, mode_hz(&avail[i]), avail[i].clock_khz);
