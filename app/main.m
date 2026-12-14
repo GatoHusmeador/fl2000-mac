@@ -295,6 +295,7 @@ static void failAlert(NSString *what, NSString *why) {
     // Async, not sync: the main thread must never wait on the engine queue. The engine can be inside fl_start,
     // which waits on the main thread, so a sync wait here deadlocks both.
     dispatch_async(self.q, ^{
+        printf("%s sleep: stopping the stream\n", NSDate.date.description.UTF8String);
         self.sleeping = YES;
         if (self.state == StRunning) fl_stop();
         self.state = StSleeping; [self refreshUI];
@@ -302,6 +303,7 @@ static void failAlert(NSString *what, NSString *why) {
 }
 - (void)didWake:(NSNotification *)n {
     dispatch_async(self.q, ^{
+        printf("%s wake: looking for the adapter\n", NSDate.date.description.UTF8String);
         self.sleeping = NO;
         self.state = [self enabled] ? StWaiting : StDisabled;
         self.holdoff = 12;       // 3 s for USB to come back
@@ -311,6 +313,7 @@ static void failAlert(NSString *what, NSString *why) {
 
 - (void)screenUnlocked:(NSNotification *)n {
     dispatch_async(self.q, ^{
+        printf("%s unlock\n", NSDate.date.description.UTF8String);
         if (self.state != StRunning || self.sleeping) return;
         printf("screen unlocked: restarting the stream\n");
         fl_stop();
