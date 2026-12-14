@@ -120,19 +120,23 @@ static void ddc_probe(void) {
     printf("ddc probe: write status 0x%08x (done %d, error %d)\n", st, !!(st & SC_DONE), !!(st & SC_STATUS));
     // Read the reply through the bridge's own DDC master (IT66121 registers 0x10-0x17, as the Linux driver uses them):
     // host control, header 0x6E (address 0x37, write form), offset 0, 11 bytes, BURST_READ (command 0), then the FIFO.
-    static const uint8_t cmds[] = {0x00, 0x03};            // 0 = BURST_READ, 3 = EDID_READ (the driver's trigger)
-    for (unsigned c = 0; c < 2 && !io_err; c++) {
+    // The official driver's sequence (src/fl2000_hdmi.c, fl2000_hdmi_read_edid_table): host control, abort, FIFO clear,
+    // then header/offset/count and EDID_READ (command 3), then poll the status and read the FIFO. Header 0x6E = address 0x37.
+    for (unsigned t = 0; t < 2 && !io_err; t++) {
+        i2c_dword(0, 0x10, 0x01);                           // host control on, header/offset/count cleared
+        i2c_dword(0, 0x14, 0x0Fu << 8);                     // DDC abort (command 0xF)
+        usleep(50000);
+        i2c_dword(0, 0x14, 0x09u << 8);                     // FIFO clear (command 0x9)
         i2c_dword(0, 0x10, 0x01 | (0x6Eu << 8) | (0x00u << 16) | (11u << 24));
-        i2c_dword(0, 0x14, (uint32_t)cmds[c] << 8);         // segment 0; command in 0x15
+        i2c_dword(0, 0x14, 0x03u << 8);                     // segment 0, EDID_READ (command 0x3)
         uint32_t bst = 0;
         for (int i = 0; i < 40 && !io_err; i++) { usleep(5000); bst = i2c_dword(1, 0x16, 0) & 0xff; if (bst & 0x80) break; }
-        printf("ddc probe: command 0x%02x: status 0x%02x (done %d, nack %d, bus wait %d, arb lost %d, fifo valid %d)\n",
-               cmds[c], bst, !!(bst & 0x80), !!(bst & 0x20), !!(bst & 0x10), !!(bst & 0x08), !!(bst & 0x01));
-        for (int k = 0; k < 2 && !io_err; k++) {
+        printf("ddc probe: try %u: status 0x%02x (done %d, nack %d, bus wait %d, arb lost %d, fifo valid %d)\n", t, bst,
+               !!(bst & 0x80), !!(bst & 0x20), !!(bst & 0x10), !!(bst & 0x08), !!(bst & 0x01));
+        for (int k = 0; k < 3 && !io_err; k++) {
             uint32_t v = i2c_dword(1, 0x17, 0);
-            printf("ddc probe: command 0x%02x fifo %d: %02x %02x %02x %02x\n", cmds[c], k, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
+            printf("ddc probe: try %u fifo %d: %02x %02x %02x %02x\n", t, k, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
         }
-        i2c_dword(0, 0x14, 0x09u << 8);                    // FIFO clear before the next try
     }
 }
 static int ddc_dword(unsigned off, uint32_t *out) {
