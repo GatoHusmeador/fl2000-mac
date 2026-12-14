@@ -179,6 +179,19 @@ static void soft_ddc(void) {
     i2c_dword(0, 0x10, saved);                                      // hand the pins back
     printf("ddc soft: restored%s\n", io_err ? " (USB/I2C errors seen)" : "");
 }
+// Experiment (FL_DDC_CMP): does 0x37 read any differently from an empty address? Each follows the same EDID read.
+static void cmp_ddc(void) {
+    for (unsigned off = 0; off <= 8; off += 8)
+        for (int k = 0; k < 2; k++) {
+            unsigned addr = k ? 0x37 : 0x3A;
+            uint32_t a = 0, v = 0, st = 0;
+            ddc_dword(off, &a);
+            fl_wr(R_I2C_SC, SC_DETECT_BITS | addr | (1u << 7) | (0x51u << 8));
+            for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
+            v = fl_rd(R_I2C_RD);
+            printf("ddc cmp: after 0x50 off %u (%08x): 0x%02x -> data %08x, status %08x\n", off, a, addr, v, st);
+        }
+}
 static void ddc_probe(void) {
     uint8_t req[4] = {0x82, 0x01, 0x60, 0}; uint8_t cs = 0x6E ^ 0x51;
     for (int i = 0; i < 3; i++) cs ^= req[i];
@@ -1211,6 +1224,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
     if (getenv("FL_DDC_PROBE")) { ddc_probe(); FAIL("DDC probe finished; nothing was streamed"); }
+    if (getenv("FL_DDC_CMP")) { cmp_ddc(); FAIL("DDC compare finished; nothing was streamed"); }
     if (getenv("FL_DDC_SOFT")) { soft_ddc(); FAIL("DDC soft test finished; nothing was streamed"); }
     build_modes();
     if (getenv("FL_LISTMODES")) {
