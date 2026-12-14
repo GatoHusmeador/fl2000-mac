@@ -21,8 +21,8 @@ This is the honest list of what is not finished, so you know what to expect:
   (on by default) removed them in A/B tests: 0 late events in 4 x 10 minutes with it, 124 without; a 60-minute run with
   the CPU and GPU saturated, and a 60-minute run at queue depth 3, were also clean. Long-term use, sleep/wake and
   fullscreen video still need more testing. Windows on the same hardware was *mostly* stable, not perfect.
-- **Chip event reports (new, unproven).** The chip reports events on a 1-byte interrupt endpoint (0x83, interface 2);
-  the Windows driver treats one as a "frame error". The app now listens and logs each one next to the late-frame lines.
+- **Chip event reports (new, unproven).** The chip reports events on a 1-byte interrupt endpoint (0x83, interface 2).
+  The app now listens and logs each one next to the late-frame lines.
   What the byte values mean is not known yet.
 - **Compressed 24-bit (experimental, hidden, not recommended).** On a USB 3 link raw 24-bit is stable and compression
   gains nothing. Compressed streams sometimes make the chip stop taking data mid-frame (it still answers control
@@ -59,7 +59,7 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 ## The menu-bar app
 
 - Starts the extra display when the adapter is plugged in and reconnects after it is unplugged and replugged.
-- **Picture format is automatic, like the Windows driver:** plain **24-bit** on a USB 3 link, compressed on USB 2.
+- **Picture format is automatic:** plain **24-bit** on a USB 3 link, compressed on USB 2.
 - **Resolution is chosen in System Settings > Displays** like any monitor (1080p, 720p and 640x480 at 60 Hz are offered;
   the app follows within a couple of seconds).
 - The display is named and identified from the monitor's own **EDID** (name, size, colour primaries), so macOS treats it
@@ -107,16 +107,11 @@ Quit the app first; only one program can hold the adapter. Debug variables: `FL_
 5. Watches for stalls (the stream occasionally stops with no USB error) and restarts it in about half a second.
 6. Listens on the chip's interrupt endpoint and logs what it reports.
 
-### What the Windows driver does
+### The adapter on Windows
 
-A USB capture of the vendor's Windows driver on a direct USB 3 port showed: plain **uncompressed 24-bit 1080p at exactly
-60 frames per second** (about 373 MB/s, even for a still desktop), no compression, and a startup that matches ours
-(configuration, pixel clock and timing registers, bridge setup, EDID read over the chip's DDC command). Its registry
-settings suggest compression and 16-bit output are fixed choices made by link speed, not live adaptation. The adapter's
-installer drive is hidden there only because the driver binds the whole device, so nothing drives that interface.
-Moving the adapter to the dock's own port removed most flicker on both machines, but not all of it: it is *mostly*
-stable on Windows too, and on the Mac a few late frames an hour remain. Compressing the stream did not clearly change
-the ordinary jitter, which suggests it is not simply a shortage of bandwidth.
+On a direct USB 3 port, the adapter on Windows streams plain **uncompressed 24-bit 1080p at 60 frames per second**
+(about 373 MB/s, even for a still desktop). Moving the adapter to a dock's own port reduced flicker on both machines,
+but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Tested
 
@@ -157,7 +152,7 @@ the ordinary jitter, which suggests it is not simply a shortage of bandwidth.
 - A monitor that mirrors from another monitor's DisplayPort-out will keep showing that input; select the HDMI input
   on the monitor or unplug the daisy-chain cable.
 - The program writes adapter registers. It never writes the EEPROM or touches HDCP. It reads the EDID over the chip's DDC
-  command, as the Windows driver does. Still: alpha, no warranty.
+  command. Still: alpha, no warranty.
 
 ## Planned
 
@@ -170,10 +165,8 @@ the ordinary jitter, which suggests it is not simply a shortage of bandwidth.
 
 ## Credits and licence
 
-Register layouts and the bring-up sequence were learned by reading the documentation and source of
-[klogg/fl2000_drm](https://github.com/klogg/fl2000_drm) (GPL-2.0) and its fork lineage. This is an independent
-implementation, not a port, but because it follows that programming sequence it is released under
-**GPL-2.0** (see `LICENSE`). No code or binaries from the vendor's drivers are included.
+Released under **GPL-2.0** (see `LICENSE`). No code or binaries from the vendor's drivers are included.
+Thanks to [klogg/fl2000_drm](https://github.com/klogg/fl2000_drm) (GPL-2.0), an open-source driver for the same adapter.
 
 The app bundle you build includes a copy of [libusb](https://libusb.info) (LGPL-2.1).
 
