@@ -29,9 +29,11 @@ This is the honest list of what is not finished, so you know what to expect:
   requests; only restarting the stream recovers it). The vendor's own Windows driver with compression switched on shows
   the same stalls (about 2 seconds each), so this looks like a chip-side problem, not just our encoder. Test streams
   made only of literals, or only of short runs, ran 40 minutes clean, so it depends on the picture content; how often
-  it happens varies from session to session. Compression stays off by default.
+  it happens varies from session to session. In later tests with real content, compressed 1080p at 60 Hz stalled 7 times
+  in 30 minutes and at 30 Hz 3 times, so halving the pixel clock did not stop it. Single-bit changes to the pixel clock
+  register made no visible difference in short tests. Compression stays off by default.
 - **GPU encoding for the compressed formats** (the raw formats are already converted on the GPU; see below).
-- **Sleep/wake:** after a long sleep the extra display once did not come back on its own.
+- **Sleep/wake:** the freeze fixed after 0.4.3 is untested through a full sleep. See Known limitations for what to expect.
 - **Not done yet:** more EDID modes, DDC/CI input switching, other FL2000 variants.
 
 ## Updates
@@ -117,9 +119,13 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 - Adapter: FL2000 `1d5c:2000` with IT66121 HDMI bridge, USB 3.0 SuperSpeed (5 Gb/s).
 - Mac: MacBook Pro 13" M1 (MacBookPro17,1), macOS 27.0.1.
-- A 1080p monitor over HDMI through a USB-C dock, at 24-bit raw with adaptive buffering: video, window dragging and the
-  Dock moving between screens, with the occasional brief flicker described above. Resolution switching, Night Shift (including the slider), colour match with an
-  identical monitor, and the hidden installer drive were checked by eye.
+- Dell U2424H (1080p) on HDMI, at 24-bit raw with adaptive buffering: video, window dragging, moving windows between
+  screens, and resolution switching, checked by eye. Night Shift and colour match with an identical monitor also checked.
+  The occasional brief flicker described above is still there.
+- A TV over HDMI: picture, and HDMI audio (HZD100) with a clean 1 kHz tone and music.
+- Long runs of 0.4.2 and 0.4.3 on the Dell with raw 24-bit: the app's 5-minute summaries reported no stalls.
+- Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. After a deep sleep the extra display can take
+  longer to come back, and it appears only after you unlock.
 
 ## Known limitations
 
@@ -148,7 +154,12 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Only FL2000 + IT66121 is supported; the program stops if the bridge ID is different. VGA dongles, other bridges,
   multiple adapters and Intel Macs are untested.
 - Uses the **private `CGVirtualDisplay`, CoreBrightness and ScreenCaptureKit APIs**, which Apple can change at any time.
-- Sleep/wake handling and Open at login are implemented but not properly tested.
+- The adapter can stop giving a picture after a long test run or heat-up, while the app still shows it as running. Unplug
+  the adapter's USB cable, wait a few seconds, and plug it back in. A plain app restart did not fix it in our tests.
+- The extra display appears only after you unlock the Mac, because macOS does not create it on the lock screen.
+- Every update, and every rebuild, resets the Screen Recording permission, so you allow it again afterwards.
+- A freeze after sleep/wake, where the menu-bar icon disappears and the screen stays black, was fixed after 0.4.3 and
+  is not yet in a release. Open at login is implemented but not properly tested.
 - A monitor that mirrors from another monitor's DisplayPort-out will keep showing that input; select the HDMI input
   on the monitor or unplug the daisy-chain cable.
 - The program writes adapter registers. It never writes the EEPROM or touches HDCP. It reads the EDID over the chip's DDC
@@ -156,11 +167,17 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Planned
 
-- **DDC/CI input switching** so the app can tell a daisy-chained monitor to show its HDMI input.
-- Offer more of the monitor's EDID modes, which needs arbitrary timing support in the engine.
+- **DDC/CI input switching**, so the app can tell a daisy-chained monitor to show its HDMI input. Read-only probe first.
+- **More of the monitor's EDID modes**, which needs arbitrary timing support in the engine.
+- **USB 2.0:** a fast stall watchdog (100–300 ms instead of about 2 s), and a test on a USB 2.0 hub.
+- **Compressed stalls:** test whether limiting run lengths removes them, then capture and replay a stalling frame to find
+  the trigger. A watchdog ships regardless.
+- **GPU encoding** for the compressed formats, for USB 2.0.
+- **Signing:** an Apple Developer ID with notarization, so Screen Recording survives updates and Gatekeeper accepts the app.
+- **Updates:** an end-to-end test of Install Update, with the next release as the test.
+- **Logging:** write sleep and wake events to the log, so gaps are easy to read.
 - Work out what the chip's interrupt reports mean, and use them to react (for example step down to 16-bit when the
   link keeps starving the chip).
-- Fix the compressed 24-bit stalls, then compare it with raw on the same workload.
 - Idle optimisation; other FL2000 variants and multiple adapters.
 
 ## Credits and licence
