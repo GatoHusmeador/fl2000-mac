@@ -108,6 +108,12 @@ static void hide_drive(void) {
 static struct { int valid; char name[16]; unsigned vendor, product, serial, mm_w, mm_h, pref_w, pref_h; double prim[8]; } edid;
 // Experiment (FL_DDC_PROBE): read-only DDC/CI query, VCP 0x60 (current input), to the monitor at 0x37 through the bridge.
 // Sends the request as a register write (offset 0x51 = DDC/CI host address, then 0x82 0x01 0x60 checksum), then reads back.
+// Write the DDC command byte (0x15) without touching the status and FIFO bytes around it (read, merge, write back).
+static void ddc_cmd(uint8_t cmd) {
+    uint32_t v = i2c_dword(1, 0x14, 0);
+    v = (v & 0xffff00ffu) | ((uint32_t)cmd << 8);
+    i2c_dword(0, 0x14, v);
+}
 static void ddc_probe(void) {
     uint8_t req[4] = {0x82, 0x01, 0x60, 0}; uint8_t cs = 0x6E ^ 0x51;
     for (int i = 0; i < 3; i++) cs ^= req[i];
@@ -124,11 +130,12 @@ static void ddc_probe(void) {
     // then header/offset/count and EDID_READ (command 3), then poll the status and read the FIFO. Header 0x6E = address 0x37.
     for (unsigned t = 0; t < 2 && !io_err; t++) {
         i2c_dword(0, 0x10, 0x01);                           // host control on, header/offset/count cleared
-        i2c_dword(0, 0x14, 0x0Fu << 8);                     // DDC abort (command 0xF)
+        ddc_cmd(0x0F);                                      // DDC abort (command 0xF)
         usleep(50000);
-        i2c_dword(0, 0x14, 0x09u << 8);                     // FIFO clear (command 0x9)
-        i2c_dword(0, 0x10, 0x01 | (0x6Eu << 8) | (0x00u << 16) | (11u << 24));
-        i2c_dword(0, 0x14, 0x03u << 8);                     // segment 0, EDID_READ (command 0x3)
+        ddc_cmd(0x09);                                      // FIFO clear (command 0x9)
+        uint32_t hdr = t == 0 ? 0x6Eu : 0xA0u;               // try 0: DDC/CI (0x37); try 1: control, EDID (0x50)
+        i2c_dword(0, 0x10, 0x01 | (hdr << 8) | (0x00u << 16) | (11u << 24));
+        ddc_cmd(0x03);                                      // segment 0, EDID_READ (command 0x3)
         uint32_t bst = 0;
         for (int i = 0; i < 40 && !io_err; i++) { usleep(5000); bst = i2c_dword(1, 0x16, 0) & 0xff; if (bst & 0x80) break; }
         printf("ddc probe: try %u: status 0x%02x (done %d, nack %d, bus wait %d, arb lost %d, fifo valid %d)\n", t, bst,
