@@ -109,6 +109,7 @@ static struct { int valid; char name[16]; unsigned vendor, product, serial, mm_w
 // Experiment (FL_DDC_PROBE): read-only DDC/CI query, VCP 0x60 (current input), to the monitor at 0x37 through the bridge.
 // Sends the request as a register write (offset 0x51 = DDC/CI host address, then 0x82 0x01 0x60 checksum), then reads back.
 static int ddc37_dword(unsigned off, uint32_t *out);
+static int ddc_dword(unsigned off, uint32_t *out);
 // Write the DDC command byte (0x15) in the bridge's DDC block.
 static void ddc_cmd(uint8_t cmd) {
     i2c_dword(0, 0x14, (uint32_t)cmd << 8);             // segment 0 in byte 0x14, command in byte 0x15
@@ -158,6 +159,14 @@ static void ddc_probe(void) {
         printf("ddc probe: direct 0x37 read %d: %s %02x %02x %02x %02x\n", k, ok ? "failed" : "ok",
                v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
         usleep(50000);
+    }
+    // Stale-data check: read the EDID at two offsets, each followed at once by 0x37. A 0x37 result that follows
+    // the EDID bytes means the engine is handing back the previous read, not an answer from the monitor.
+    for (unsigned off = 0; off <= 8 && !io_err; off += 8) {
+        uint32_t a = 0, b = 0;
+        int ea = ddc_dword(off, &a), eb = ddc37_dword(0x51, &b);
+        printf("ddc probe: stale check: 0x50 off %u %s %08x, then 0x37 %s %08x\n", off,
+               ea ? "failed" : "ok", a, eb ? "failed" : "ok", b);
     }
 }
 static int ddc37_dword(unsigned off, uint32_t *out) {
