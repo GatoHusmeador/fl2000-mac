@@ -118,15 +118,19 @@ static void ddc_probe(void) {
     uint32_t st = 0;
     for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
     printf("ddc probe: write status 0x%08x (done %d, error %d)\n", st, !!(st & SC_DONE), !!(st & SC_STATUS));
-    usleep(60000);
-    for (unsigned off = 0; off < 12 && !io_err; off += 4) {
-        fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x37 | (1u << 7) | (off << 8));
-        st = 0;
-        for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
-        uint32_t v = (st & SC_DONE) && !(st & SC_STATUS) ? fl_rd(R_I2C_RD) : 0;
-        printf("ddc probe: read off %u status 0x%08x data %02x %02x %02x %02x\n", off, st,
-               v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
-    }
+    // Variants: the control bits sent with the read (the offset phase may be selected by one of them).
+    static const uint32_t masks[] = {SC_DETECT_BITS, 1u << 28, 1u << 30, 0};
+    for (unsigned m = 0; m < 4 && !io_err; m++) {
+            usleep(200000);
+            for (unsigned off = 0; off < 12 && !io_err; off += 4) {
+                fl_wr(R_I2C_SC, masks[m] | 0x37 | (1u << 7) | (off << 8));
+                st = 0;
+                for (int i = 0; i < 100 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
+                uint32_t v = (st & SC_DONE) && !(st & SC_STATUS) ? fl_rd(R_I2C_RD) : 0;
+                printf("ddc probe: control 0x%08x, off %u: status 0x%08x data %02x %02x %02x %02x\n",
+                       masks[m], off, st, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24);
+            }
+        }
 }
 static int ddc_dword(unsigned off, uint32_t *out) {
     fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x50 | (1u << 7) | (off << 8));
