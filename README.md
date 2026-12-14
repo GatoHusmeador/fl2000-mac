@@ -34,7 +34,7 @@ This is the honest list of what is not finished, so you know what to expect:
   register made no visible difference in short tests. Compression stays off by default.
 - **GPU encoding for the compressed formats** (the raw formats are already converted on the GPU; see below).
 - **Sleep/wake:** the freeze fixed after 0.4.3 is untested through a full sleep. See Known limitations for what to expect.
-- **Not done yet:** more EDID modes, DDC/CI input switching, other FL2000 variants.
+- **Not done yet:** DDC/CI input switching, other FL2000 variants.
 
 ## Updates
 
@@ -62,8 +62,8 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 
 - Starts the extra display when the adapter is plugged in and reconnects after it is unplugged and replugged.
 - **Picture format is automatic:** plain **24-bit** on a USB 3 link, compressed on USB 2.
-- **Resolution is chosen in System Settings > Displays** like any monitor (1080p, 720p and 640x480 at 60 Hz are offered;
-  the app follows within a couple of seconds).
+- **Resolution is chosen in System Settings > Displays** like any monitor (1080p, 720p and 640x480, plus the other
+  progressive modes the monitor's EDID lists, up to 1920x1080 and 75 Hz; the app follows within a couple of seconds).
 - The display is named and identified from the monitor's own **EDID** (name, size, colour primaries), so macOS treats it
   like that monitor and colour management matches an identical monitor on another port.
 - **Night Shift and f.lux** tints are applied to the frames (the capture is taken before any tint).
@@ -140,7 +140,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 **Picture**
 - The compressed formats are lossy or limited (15-bit, or 8-8-7 bits for compressed 24-bit) and can show banding.
-- Only 1080p, 720p and 640x480 at 60 Hz; the monitor's other EDID modes are not offered. No HiDPI/Retina scaled modes.
+- Modes from the monitor's EDID are new and tested on one monitor; interlaced modes and anything above 1920x1080 are
+  not offered. No HiDPI/Retina scaled modes.
 - The extra display only exists while a user is logged in; it does not appear on the login screen.
 - **HDMI audio (new, tested on one TV).** The adapter contains a separate USB audio chip that shows up on the Mac as an
   output named **HZD100**. The app now puts the HDMI chip in real HDMI mode (infoframes, 48 kHz stereo) so that sound sent
@@ -168,12 +169,10 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 ## Planned
 
 - **DDC/CI input switching**, so the app can tell a daisy-chained monitor to show its HDMI input. Read-only probe first.
-- **More of the monitor's EDID modes**, which needs arbitrary timing support in the engine.
 - **USB 2.0:** a fast stall watchdog (100–300 ms instead of about 2 s), and a test on a USB 2.0 hub.
 - **Compressed stalls:** test whether limiting run lengths removes them, then capture and replay a stalling frame to find
   the trigger. A watchdog ships regardless.
 - **GPU encoding** for the compressed formats, for USB 2.0.
-- **Signing:** an Apple Developer ID with notarization, so Screen Recording survives updates and Gatekeeper accepts the app.
 - **Updates:** an end-to-end test of Install Update, with the next release as the test.
 - **Logging:** write sleep and wake events to the log, so gaps are easy to read.
 - Work out what the chip's interrupt reports mean, and use them to react (for example step down to 16-bit when the

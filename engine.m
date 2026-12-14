@@ -185,8 +185,10 @@ static int ddc_dword(unsigned off, uint32_t *out) {
     *out = fl_rd(R_I2C_RD);
     return 0;
 }
+static uint8_t edid_raw[256];
 static void read_edid(void) {
     memset(&edid, 0, sizeof edid);
+    memset(edid_raw, 0, sizeof edid_raw);
     uint8_t b[256] = {0}; int n = 0;
     for (unsigned off = 0; off < 128 && !io_err; off += 4) {
         uint32_t v; if (ddc_dword(off, &v)) break;
@@ -196,6 +198,13 @@ static void read_edid(void) {
     unsigned sum = 0; for (int i = 0; i < 128; i++) sum += b[i];
     if (n < 128 || memcmp(b, hdr, 8) || (sum & 255)) { printf("monitor identity (EDID) not available; using a generic one\n"); return; }
     edid.valid = 1;
+    if (b[126]) {                                           // first extension block (CEA-861): more video modes
+        unsigned x = 128;
+        for (; x < 256 && !io_err; x += 4) { uint32_t v; if (ddc_dword(x, &v)) break; memcpy(b + x, &v, 4); }
+        unsigned xs = 0; for (int i = 128; i < 256; i++) xs += b[i];
+        if (x < 256 || (xs & 255)) memset(b + 128, 0, 128); else n = 256;
+    }
+    memcpy(edid_raw, b, sizeof edid_raw);
     edid.vendor = (b[8] << 8) | b[9]; edid.product = b[10] | b[11] << 8;
     edid.serial = b[12] | b[13] << 8 | b[14] << 16 | (unsigned)b[15] << 24;
     edid.mm_w = b[21] * 10; edid.mm_h = b[22] * 10;
@@ -333,6 +342,7 @@ static uint64_t pll_calc(uint64_t clock_mil, struct pll *p, uint32_t *calc) {
 }
 
 struct mode { const char *name; unsigned clock_khz, hd, hss, hse, ht, vd, vss, vse, vt; int hpos, vpos; };
+static int mode_quiet;
 static const struct mode modes[] = {
     {"720p", 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 1, 1},
     {"1080p", 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},
@@ -351,7 +361,7 @@ static int mode_calc(struct mode *m, struct pll *p) {
         uint64_t err = pll_calc(clock_mil * (m->ht + d) / m->ht, p, &calc);
         if (calc < MIN_PIX || calc > MAX_PIX) continue;
         if (err < PPM_MAX) {
-            printf("  pixel clock %u Hz, error %llu ppm, htotal %u -> %d\n", calc, (unsigned long long)err, m->ht, (int)m->ht + d);
+            if (!mode_quiet) printf("  pixel clock %u Hz, error %llu ppm, htotal %u -> %d\n", calc, (unsigned long long)err, m->ht, (int)m->ht + d);
             m->ht += d;
             m->clock_khz = calc / 1000;
             uint32_t c2 = 0;
@@ -360,6 +370,91 @@ static int mode_calc(struct mode *m, struct pll *p) {
         }
     }
     return -1;
+}
+
+// ---------------- the modes on offer: the built-in ones, then whatever else the monitor's EDID lists ----------------
+static unsigned mode_hz(const struct mode *m) { uint64_t t = (uint64_t)m->ht * m->vt; return t ? (unsigned)(((uint64_t)m->clock_khz * 1000 + t / 2) / t) : 0; }
+#define MAXMODES 40
+static struct mode avail[MAXMODES];
+static char avail_name[MAXMODES][16];
+static int navail;
+
+static void add_mode(struct mode m) {
+    unsigned hz = mode_hz(&m);
+    if (navail >= MAXMODES || m.hd < 640 || m.hd > 1920 || m.vd < 480 || m.vd > 1080 || m.hd % 8 || hz < 24 || hz > 75) return;
+    if (m.hss < m.hd || m.hse <= m.hss || m.ht < m.hse || m.vss < m.vd || m.vse <= m.vss || m.vt < m.vse) return;
+    for (int i = 0; i < navail; i++) if (avail[i].hd == m.hd && avail[i].vd == m.vd && mode_hz(&avail[i]) == hz) return;
+    struct mode t = m; struct pll p;
+    mode_quiet = 1; int bad = mode_calc(&t, &p); mode_quiet = 0;
+    if (bad) return;                                          // no usable pixel clock for it
+    if (!m.name) {
+        if (hz == 60) snprintf(avail_name[navail], sizeof avail_name[0], "%ux%u", m.hd, m.vd);
+        else snprintf(avail_name[navail], sizeof avail_name[0], "%ux%u@%u", m.hd, m.vd, hz);
+        m.name = avail_name[navail];
+    }
+    avail[navail++] = m;
+}
+
+// VESA DMT timings for the EDID's "established" and "standard" entries, which only give size and refresh rate.
+static const struct mode dmt[] = {
+    {0, 31500, 640, 656, 720, 840, 480, 481, 484, 500, 0, 0},           {0, 49500, 800, 816, 896, 1056, 600, 601, 604, 625, 1, 1},
+    {0, 65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, 0, 0},       {0, 78750, 1024, 1040, 1136, 1312, 768, 769, 772, 800, 1, 1},
+    {0, 108000, 1152, 1216, 1344, 1600, 864, 865, 868, 900, 1, 1},      {0, 83500, 1280, 1352, 1480, 1680, 800, 803, 809, 831, 0, 1},
+    {0, 108000, 1280, 1376, 1488, 1800, 960, 961, 964, 1000, 1, 1},     {0, 108000, 1280, 1328, 1440, 1688, 1024, 1025, 1028, 1066, 1, 1},
+    {0, 135000, 1280, 1296, 1440, 1688, 1024, 1025, 1028, 1066, 1, 1},  {0, 106500, 1440, 1520, 1672, 1904, 900, 903, 909, 934, 0, 1},
+    {0, 108000, 1600, 1624, 1704, 1800, 900, 901, 904, 1000, 1, 1},     {0, 146250, 1680, 1784, 1960, 2240, 1050, 1053, 1059, 1089, 0, 1},
+};
+static void add_by_size(unsigned w, unsigned h, unsigned hz) {
+    for (unsigned i = 0; i < sizeof dmt / sizeof *dmt; i++)
+        if (dmt[i].hd == w && dmt[i].vd == h && mode_hz(&dmt[i]) == hz) add_mode(dmt[i]);
+}
+
+// CEA-861 video codes (progressive, up to 1080p).
+static const struct { uint8_t vic; struct mode m; } cea[] = {
+    {2,  {0, 27000, 720, 736, 798, 858, 480, 489, 495, 525, 0, 0}},        {17, {0, 27000, 720, 732, 796, 864, 576, 581, 586, 625, 0, 0}},
+    {19, {0, 74250, 1280, 1720, 1760, 1980, 720, 725, 730, 750, 1, 1}},    {31, {0, 148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, 1, 1}},
+    {32, {0, 74250, 1920, 2558, 2602, 2750, 1080, 1084, 1089, 1125, 1, 1}}, {33, {0, 74250, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, 1, 1}},
+    {34, {0, 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1}},
+};
+
+static void add_detailed(const uint8_t *d) {                  // an 18-byte detailed timing descriptor
+    unsigned clk = (d[0] | d[1] << 8) * 10;
+    if (!clk || (d[17] & 0x80)) return;                       // not a timing, or interlaced
+    unsigned ha = d[2] | (d[4] & 0xf0) << 4, hbl = d[3] | (d[4] & 0x0f) << 8, va = d[5] | (d[7] & 0xf0) << 4, vbl = d[6] | (d[7] & 0x0f) << 8;
+    unsigned hso = d[8] | (d[11] & 0xc0) << 2, hsw = d[9] | (d[11] & 0x30) << 4, vso = (d[10] >> 4) | (d[11] & 0x0c) << 2, vsw = (d[10] & 0x0f) | (d[11] & 0x03) << 4;
+    int digital = (d[17] & 0x18) == 0x18;
+    add_mode((struct mode){0, clk, ha, ha + hso, ha + hso + hsw, ha + hbl, va, va + vso, va + vso + vsw, va + vbl,
+                           digital && (d[17] & 2), digital && (d[17] & 4)});
+}
+
+static void build_modes(void) {
+    navail = 0;
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
+        if (strcmp(modes[i].name, "800x600") && strcmp(modes[i].name, "1080p30")) add_mode(modes[i]);
+    if (!edid.valid) return;
+    const uint8_t *b = edid_raw;
+    for (int o = 54; o < 126; o += 18) add_detailed(b + o);
+    if (b[128] == 0x02 && b[130] >= 4 && b[130] <= 127) {     // CEA extension
+        for (int o = 132; o < 128 + b[130]; o += 1 + (b[o] & 31)) {
+            if (b[o] >> 5 != 2) continue;                     // video data block
+            for (int k = 1; k <= (b[o] & 31) && o + k < 256; k++) {
+                unsigned v = b[o + k]; if (v >= 129 && v <= 192) v &= 127;
+                for (unsigned c = 0; c < sizeof cea / sizeof *cea; c++) if (cea[c].vic == v) add_mode(cea[c].m);
+            }
+        }
+        for (int o = 128 + b[130]; o + 18 <= 255; o += 18) add_detailed(b + o);
+    }
+    for (int o = 38; o < 54; o += 2) {                        // standard timings
+        if (b[o] <= 1) continue;
+        unsigned w = (b[o] + 31) * 8, a = b[o + 1] >> 6, hz = (b[o + 1] & 63) + 60;
+        add_by_size(w, a == 0 ? w * 10 / 16 : a == 1 ? w * 3 / 4 : a == 2 ? w * 4 / 5 : w * 9 / 16, hz);
+    }
+    if (b[35] & 0x04) add_by_size(640, 480, 75);              // established timings
+    if (b[35] & 0x01) add_mode(modes[3]);                     // 800x600 at 60
+    if (b[36] & 0x40) add_by_size(800, 600, 75);
+    if (b[36] & 0x08) add_by_size(1024, 768, 60);
+    if (b[36] & 0x02) add_by_size(1024, 768, 75);
+    if (b[36] & 0x01) add_by_size(1280, 1024, 75);
 }
 
 static void set_pll(const struct pll *p) {
@@ -415,8 +510,9 @@ static volatile uint64_t settle_until;                     // late frames during
 static volatile int tint_on = 0;
 static int tint_poll = 0;
 static const char *cur_mode = "1080p";
+static unsigned cur_hz = 60;
 static void adapt_buffering(void);
-static char req_mode[8] = "";
+static char req_mode[16] = "";
 const char *fl_current_mode(void) { return cur_mode; }
 const char *fl_requested_mode(void) { return req_mode; }
 static volatile uint8_t tint_r = 255, tint_g = 255, tint_b = 255;
@@ -1002,10 +1098,6 @@ unsigned fl_frame_size(void) { return last_size; }
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
     if (!strcmp(want, "auto")) want = "1080p";
-    struct mode m = {0};
-    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
-        if (!strcmp(modes[i].name, want)) m = modes[i];
-    if (!m.name) { snprintf(err, errlen, "unknown mode %s", want); return -1; }
 
     if (format == FL_AUTO) {
         fl_present();                                       // reads the link speed
@@ -1013,7 +1105,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         printf("link speed %s: using %s\n", link_speed >= LIBUSB_SPEED_SUPER ? "USB 3" : "USB 2 or unknown", format == FL_RGB888 ? "24-bit raw" : "compressed");
     }
     io_err = 0; dev_gone = 0; cap_dead = 0; running = 0; paused = 0; inflight = 0;
-    frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0; tint_poll = 0; cur_mode = m.name;
+    frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0; tint_poll = 0;
     memset(users, 0, sizeof users);
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
@@ -1029,25 +1121,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER; init_dither();
     level = 0;
     row_dither = getenv("FL_DITHER") != NULL;      // off by default: it doubled stalls in testing
-    W = m.hd; H = m.vd; frame_bytes = ((W * H * bpp) + 7) & ~7u;
-
-    struct pll nominal, modepll; uint32_t c0 = 0;
+    struct pll nominal; uint32_t c0 = 0;
     if (pll_calc(MIN_PIX * PREC, &nominal, &c0) >= PPM_MAX) FAIL("clock calculation failed");
-    if (mode_calc(&m, &modepll)) FAIL("cannot reach the %s pixel clock", want);
-    for (int i = 0; i < NBUF; i++) {                      // start with black frames
-        { size_t bl = ((size_t)W * H * 3 + 16 + 16383) & ~(size_t)16383; if (posix_memalign((void **)&bufs[i], 16384, bl)) FAIL("out of memory"); memset(bufs[i], 0, bl); }
-        buflen[i] = comp24 ? finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H))
-                  : compressed ? finish_stream((uint16_t *)bufs[i], put_run_end((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
-    }
-    last_size = buflen[0];
-    gpu_check = getenv("FL_GPU_CHECK") != NULL;
-    gpu_on = gpu_wanted && !compressed && (bpp == 3 || (bpp == 2 && dither));
-    if (gpu_on) {
-        if (gpu_setup()) printf("GPU conversion on (%s)\n", bpp == 3 ? "24-bit" : "16-bit dithered");
-        else { gpu_teardown(); printf("GPU setup failed; using the CPU\n"); }
-        fflush(stdout);
-    }
-    gpu_checked = gpu_bad = 0;
 
     if (libusb_init(&ctx)) FAIL("libusb init failed");
     st_ctx = 1;
@@ -1073,6 +1148,38 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
     if (getenv("FL_DDC_PROBE")) { ddc_probe(); FAIL("DDC probe finished; nothing was streamed"); }
+    build_modes();
+    if (getenv("FL_LISTMODES")) {
+        for (int i = 0; i < navail; i++) printf("mode %-14s %ux%u @ %u Hz, %u kHz\n", avail[i].name, avail[i].hd, avail[i].vd, mode_hz(&avail[i]), avail[i].clock_khz);
+        FAIL("mode list printed; nothing was streamed");
+    }
+    struct mode m = {0};
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, want)) m = modes[i];
+    for (int i = 0; i < navail && !m.name; i++) if (!strcmp(avail[i].name, want)) m = avail[i];
+    if (!m.name) {                                            // a saved choice this monitor does not list
+        printf("mode %s is not available on this monitor; using 1080p\n", want);
+        for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, "1080p")) m = modes[i];
+    }
+    cur_mode = m.name; cur_hz = mode_hz(&m);
+    W = m.hd; H = m.vd; frame_bytes = ((W * H * bpp) + 7) & ~7u;
+
+    struct pll modepll;
+    if (mode_calc(&m, &modepll)) FAIL("cannot reach the %s pixel clock", want);
+    for (int i = 0; i < NBUF; i++) {                      // start with black frames
+        { size_t bl = ((size_t)W * H * 3 + 16 + 16383) & ~(size_t)16383; if (posix_memalign((void **)&bufs[i], 16384, bl)) FAIL("out of memory"); memset(bufs[i], 0, bl); }
+        buflen[i] = comp24 ? finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H))
+                  : compressed ? finish_stream((uint16_t *)bufs[i], put_run_end((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
+    }
+    last_size = buflen[0];
+    gpu_check = getenv("FL_GPU_CHECK") != NULL;
+    gpu_on = gpu_wanted && !compressed && (bpp == 3 || (bpp == 2 && dither));
+    if (gpu_on) {
+        if (gpu_setup()) printf("GPU conversion on (%s)\n", bpp == 3 ? "24-bit" : "16-bit dithered");
+        else { gpu_teardown(); printf("GPU setup failed; using the CPU\n"); }
+        fflush(stdout);
+    }
+    gpu_checked = gpu_bad = 0;
+
     if (getenv("FL_EDID_SERIAL"))edid.serial = (unsigned)strtoul(getenv("FL_EDID_SERIAL"), NULL, 0);
     if (getenv("FL_EDID_NOSIZE")) edid.mm_w = edid.mm_h = 0;
     if (getenv("FL_EDID_VENDOR")) edid.vendor = (unsigned)strtoul(getenv("FL_EDID_VENDOR"), NULL, 0);
@@ -1160,9 +1267,9 @@ retry_virtual_display:;
         vd = [[CGVirtualDisplay alloc] initWithDescriptor:d];
         CGVirtualDisplaySettings *vs = [[CGVirtualDisplaySettings alloc] init];
         vs.hiDPI = 0;
-        NSMutableArray *ml = [NSMutableArray arrayWithObject:[[CGVirtualDisplayMode alloc] initWithWidth:vw height:vh refreshRate:60]];
-        for (unsigned k = 0; k < sizeof modes / sizeof *modes; k++)           // the other modes, chosen in macOS Displays settings
-            if ((modes[k].hd != vw || modes[k].vd != vh) && strcmp(modes[k].name, "800x600") && strcmp(modes[k].name, "1080p30")) [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:modes[k].hd height:modes[k].vd refreshRate:60]];
+        NSMutableArray *ml = [NSMutableArray arrayWithObject:[[CGVirtualDisplayMode alloc] initWithWidth:vw height:vh refreshRate:cur_hz]];
+        for (int k = 0; k < navail; k++)                                      // the others, chosen in macOS Displays settings
+            if (avail[k].hd != vw || avail[k].vd != vh || mode_hz(&avail[k]) != cur_hz) [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:avail[k].hd height:avail[k].vd refreshRate:mode_hz(&avail[k])]];
         vs.modes = ml;
         vok = vd && [vd applySettings:vs];
         vdisplay = vd;
@@ -1178,7 +1285,7 @@ retry_virtual_display:;
         for (NSObject *o in all) {
             CGDisplayModeRef dm = (__bridge CGDisplayModeRef)o;
             if (CGDisplayModeGetWidth(dm) == vw && CGDisplayModeGetHeight(dm) == vh &&
-                CGDisplayModeGetPixelWidth(dm) == vw && CGDisplayModeGetPixelHeight(dm) == vh) {
+                CGDisplayModeGetPixelWidth(dm) == vw && CGDisplayModeGetPixelHeight(dm) == vh && fabs(CGDisplayModeGetRefreshRate(dm) - cur_hz) < 1) {
                 CGError ce = CGDisplaySetDisplayMode(vd.displayID, dm, NULL);
                 if (ce) printf("could not set %ux%u on the virtual display (error %d)\n", vw, vh, ce);
                 break;
@@ -1429,10 +1536,11 @@ int fl_tick(void) {
         CGDisplayModeRef dm = CGDisplayCopyDisplayMode(vdisplay.displayID);
         if (dm) {
             unsigned w = (unsigned)CGDisplayModeGetWidth(dm), hh = (unsigned)CGDisplayModeGetHeight(dm);
+            unsigned hz = (unsigned)(CGDisplayModeGetRefreshRate(dm) + 0.5);
             CGDisplayModeRelease(dm);
-            if (w != W || hh != H)
-                for (unsigned k = 0; k < sizeof modes / sizeof *modes; k++)
-                    if (modes[k].hd == w && modes[k].vd == hh) { snprintf(req_mode, sizeof req_mode, "%s", modes[k].name); printf("resolution changed to %s in Displays settings\n", req_mode); return -3; }
+            if (w != W || hh != H || (hz && hz != cur_hz))
+                for (int k = 0; k < navail; k++)
+                    if (avail[k].hd == w && avail[k].vd == hh && (!hz || mode_hz(&avail[k]) == hz)) { snprintf(req_mode, sizeof req_mode, "%s", avail[k].name); printf("resolution changed to %s in Displays settings\n", req_mode); return -3; }
         }
     }
     if (dev_gone) return -1;
