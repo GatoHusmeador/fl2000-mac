@@ -622,7 +622,7 @@ static int level = 0;
 // 5 bits, so band edges are staggered between lines while horizontal runs stay intact.
 static int row_dither = 1;
 static const uint8_t row_nudge[4] = {0, 4, 2, 6};
-static unsigned size_high = 2000000u, size_low = 900000u;   // 16-bit compressed: frame size above/below which the next frames get a coarser/finer level (FL_CAP=<bytes> sets the high mark; the low mark is 0.8x, like the vendor's)
+static unsigned size_high = 2000000u, size_low = 900000u;   // 16-bit compressed: frame size above/below which the next frames get a coarser/finer level (FL_CAP=<bytes> sets the high mark; the low mark is 0.8x)
 
 static inline unsigned put_run(uint16_t *o, unsigned n, uint16_t px, unsigned len) {
     while (len) {
