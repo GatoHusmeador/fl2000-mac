@@ -1,9 +1,7 @@
 // FL2000 engine: bring-up of an FL2000 + IT66121 adapter, a virtual display, ScreenCaptureKit
 // capture and libusb streaming. See engine.h.
 //
-// Independent implementation. Register addresses and step order come from reading the
-// documentation and source of github.com/klogg/fl2000_drm (GPL-2.0); because this follows that
-// driver's programming sequence, this project is released under GPL-2.0 (see LICENSE).
+// Released under GPL-2.0 (see LICENSE). Thanks to github.com/klogg/fl2000_drm (GPL-2.0).
 // No code or binaries from the vendor's drivers are used or included.
 //
 // Never touches: 0x8000 (read-to-clear status), the SPI/EEPROM bits in CTRL2 (0x8064) and

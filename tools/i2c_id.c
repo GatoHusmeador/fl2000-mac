@@ -1,7 +1,7 @@
 // Ask an FL2000 to read the 4 ID bytes of an HDMI bridge (IT66121 expected: 54 49 12 x6)
 // through its I2C command registers. Touches only 0x8020 (I2C command/status) and 0x8024
 // (I2C read data). Never reads 0x8000 (read-to-clear) and never touches SPI/EEPROM.
-// Register layout from github.com/klogg/fl2000_drm (read for documentation only).
+// Credits: see README.
 #include <libusb.h>
 #include <stdint.h>
 #include <stdio.h>
