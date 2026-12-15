@@ -19,6 +19,7 @@
 #include <mach/mach_time.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
+#include <math.h>
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <dlfcn.h>
@@ -146,8 +147,6 @@ static void read_edid(void) {
         else if (d[3] == 0xfc) { memcpy(edid.name, d + 5, 13); for (int i = 0; i < 13; i++) if (edid.name[i] == '\n') edid.name[i] = 0; }
     }
     printf("monitor: %s (%ux%u native)\n", edid.name[0] ? edid.name : "unnamed", edid.pref_w, edid.pref_h);
-    if (getenv("FL_EDIDINFO")) printf("  primaries R %.3f,%.3f G %.3f,%.3f B %.3f,%.3f W %.3f,%.3f\n", edid.prim[0], edid.prim[1], edid.prim[2], edid.prim[3], edid.prim[4], edid.prim[5], edid.prim[6], edid.prim[7]);
-    if (verbose || getenv("FL_EDIDINFO")) printf("  EDID vendor 0x%04x product 0x%04x serial 0x%08x size %ux%u mm, %u blocks read\n", edid.vendor, edid.product, edid.serial, edid.mm_w, edid.mm_h, n / 128);
 }
 
 static uint8_t it_rd(unsigned reg) { return (i2c_dword(1, reg & ~3u, 0) >> ((reg & 3) * 8)) & 0xff; }
@@ -163,7 +162,6 @@ static void it_upd(unsigned reg, uint8_t mask, uint8_t val) {
     it_wr(reg, (cur & ~mask) | (val & mask));
 }
 
-// ---------------- HDMI mode and audio (experimental, off unless asked) ----------------
 // The adapter carries a separate USB audio chip (HZD100) wired to the IT66121's I2S input. Our normal output is DVI (no
 // infoframes), so nothing reaches the HDMI cable. This switches the bridge to HDMI signalling and sets up 48 kHz stereo
 // I2S with an external 256fs clock, following the open Linux IT66121 driver.
@@ -200,31 +198,6 @@ static void audio_setup(const char *mode) {
     it_upd(0x04, 0x14, 0);                   // release the audio reset
     it_upd(0xE0, 0x0f, 0x01);                // enable I2S input 0
     it_upd(0xC1, 0x01, 0);                   // not muted
-}
-// Test aid (FL_AUDIO_SWEEP=1): cycle through input-format variants every 12 s so a listener can say which one sounds clean.
-static void *audio_sweep(void *arg) {
-    static const struct { const char *what; uint8_t e0, e1, clk; unsigned n; } v[] = {   // sweep 2: input choice and sample rate
-        { "reference (I2S pin 0, 48 kHz)", 0x01, 0x01, 0x15, 6144 },
-        { "S/PDIF input",                  0x11, 0x01, 0x15, 6144 },
-        { "S/PDIF input, I2S off",         0x10, 0x01, 0x15, 6144 },
-        { "I2S pin 1",                     0x02, 0x01, 0x15, 6144 },
-        { "I2S pin 2",                     0x04, 0x01, 0x15, 6144 },
-        { "I2S pin 3",                     0x08, 0x01, 0x15, 6144 },
-        { "N for 44.1 kHz",                0x01, 0x01, 0x15, 6272 },
-        { "N for 32 kHz",                  0x01, 0x01, 0x15, 4096 },
-        { "N for 96 kHz",                  0x01, 0x01, 0x15, 12288 },
-    };
-    int total = sizeof v / sizeof *v;
-    for (int i = 0; i < total; i++) {
-        it_upd(0x04, 0x14, 0x14);
-        it_wr(0x58, v[i].clk); it_wr(0xE0, v[i].e0 & 0xf0); it_wr(0xE1, v[i].e1);
-        it_wr_bank1(0x133, v[i].n & 0xff); it_wr_bank1(0x134, (v[i].n >> 8) & 0xff); it_wr_bank1(0x135, (v[i].n >> 16) & 0xf);
-        it_upd(0x04, 0x14, 0); it_upd(0xE0, 0x0f, v[i].e0 & 0x0f);
-        time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
-        printf("audio sweep %d/%d at %02d:%02d:%02d: %s\n", i + 1, total, tm.tm_hour, tm.tm_min, tm.tm_sec, v[i].what); fflush(stdout);
-        sleep(12);
-    }
-    return NULL;
 }
 static void audio_report(void) {
     uint32_t cts = (it_rd_bank1(0x1A2) << 12) | (it_rd_bank1(0x1A1) << 4) | (it_rd_bank1(0x1A0) >> 4);
@@ -308,8 +281,11 @@ static unsigned mode_hz(const struct mode *m) { uint64_t t = (uint64_t)m->ht * m
 static struct mode avail[MAXMODES];
 static char avail_name[MAXMODES][16];
 static int navail;
+static int usb2 = 0;                        // on a USB 2 link only small modes get a picture (the frames do not fit otherwise)
+#define USB2_MAX_PIXELS (1280 * 720)   // USB 2.0 links carry about 40 MB/s: 720p60 at most
 
 static void add_mode(struct mode m) {
+    if (usb2 && (m.hd * m.vd > USB2_MAX_PIXELS || mode_hz(&m) > 60)) return;
     unsigned hz = mode_hz(&m);
     if (navail >= MAXMODES || m.hd < 640 || m.hd > 1920 || m.vd < 480 || m.vd > 1080 || m.hd % 8 || hz < 24 || hz > 75) return;
     if (m.hss < m.hd || m.hse <= m.hss || m.ht < m.hse || m.vss < m.vd || m.vse <= m.vss || m.vt < m.vse) return;
@@ -458,6 +434,7 @@ static volatile int running = 0, paused = 0, dev_gone = 0, cap_dead = 0;
 static volatile unsigned long frames_done = 0, stream_errors = 0, captured = 0;
 static volatile int inflight = 0;
 static int stall_events = 0;
+static volatile uint64_t t_last_done = 0, fw_restart_at = 0, fw_last_good = 0;
 
 #define MAXCH 16
 struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; volatile uint64_t t_sub; int fresh; volatile int io_status; };
@@ -467,6 +444,7 @@ static struct slot slots[SLOTS];
 
 // Pixel stream through Apple's IOUSBHost (raw formats): its I/O buffers are mapped for the USB controller once, while
 // libusb makes the kernel map each 6 MB frame on every send. Registers and chip events stay on libusb.
+static int gpu_wanted = 0, gpu_on = 0;
 static int io_wanted = 1, io_on = 0;
 static IOUSBHostInterface *io_intf; static IOUSBHostPipe *io_pipe; static NSMutableData *io_data[NBUF];
 void fl_set_iousb(int on) { io_wanted = on; }
@@ -498,7 +476,6 @@ static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mu
 #define EP_INT 0x83
 struct chip_ev { uint64_t at; uint8_t byte; };
 static struct chip_ev chip_ring[64];
-static uint32_t diag_801c = 0;
 static volatile unsigned chip_n = 0, chip_printed = 0;
 static unsigned long chip_total = 0;
 static struct libusb_transfer *intr_xfer; static uint8_t intr_buf[8]; static volatile int intr_pending = 0, intr_claimed = 0;
@@ -547,11 +524,9 @@ static int libusb_rt = 0;
 static volatile unsigned long jit20;           // completion gaps over 20 ms (late-ish, even if not a flicker)
 void fl_jitter_stats(unsigned long *over20) { if (over20) *over20 = jit20; jit20 = 0; }
 void fl_set_libusb_rt(int on) { libusb_rt = on; }
-static int depth_fixed = 0, chipdiag = 0, starve_test = 0;
-void fl_set_depth(int n) { depth_fixed = n < 2 ? 0 : n > 6 ? 6 : n; }
-void fl_set_chipdiag(int on) { chipdiag = on; }
-void fl_set_starve(int on) { starve_test = on; }
 enum { XF_OK, XF_CANCELLED, XF_GONE, XF_ERROR };
+static int depth_fixed = 0;
+void fl_set_depth(int n) { depth_fixed = n < 2 ? 0 : n > 6 ? 6 : n; }
 static void note_status(enum libusb_transfer_status s) {
     if (s == LIBUSB_TRANSFER_NO_DEVICE) dev_gone = 1;
     if (s != LIBUSB_TRANSFER_COMPLETED && s != LIBUSB_TRANSFER_CANCELLED) stream_errors++;
@@ -561,6 +536,7 @@ static void frame_done(struct slot *sl, int result);
 static int io_result(IOReturn r) {
     return r == kIOReturnSuccess ? XF_OK : r == kIOReturnAborted ? XF_CANCELLED : (r == kIOReturnNoDevice || r == kIOReturnNotAttached || r == kIOReturnNotResponding) ? XF_GONE : XF_ERROR;
 }
+static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void submit_pair(struct slot *sl) {
     sl->buf = acquire_latest();
     sl->fresh = !buf_sent[sl->buf]; buf_sent[sl->buf] = 1;
@@ -596,9 +572,9 @@ static void LIBUSB_CALL zlp_cb(struct libusb_transfer *t) {
 }
 static void frame_done(struct slot *sl, int result) {
     if (result == XF_OK) {
-        frames_done++;
-        static uint64_t prev; static int trace = -1;
-        if (trace < 0) trace = getenv("FL_TRACE") != NULL;
+        frames_done++; t_last_done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (fw_restart_at) { printf("  fast watchdog: picture back %.0f ms after the last good frame (restart took %.0f ms)\n", (t_last_done - fw_last_good) / 1e6, (t_last_done - fw_restart_at) / 1e6); fflush(stdout); fw_restart_at = 0; }
+        static uint64_t prev;
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);     // a frame arriving late (60 Hz = 16.7 ms) is a flash
         unsigned long my_seq = comp_seq;
         trace_ring[my_seq % 1024] = (struct trace_rec){ sl->t_sub, now, buflen[sl->buf] / 1024, (int)inflight };
@@ -662,6 +638,28 @@ static void *events(void *arg) {
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); ev_cbs = 0; ev_submit_max = 0;
         libusb_handle_events_timeout(ctx, &(struct timeval){0, 100000});
         if (ev_cbs) { ev_ring[ev_n % 256] = (struct ev_rec){ t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), ev_cbs, (unsigned)(ev_submit_max / 1000) }; ev_n++; }
+    }
+    return NULL;
+}
+static void restart_stream(void);
+static unsigned long fw_armed_at = 120;   // fast watchdog fires only after this many frames (2 s at start, 0.5 s after a restart)
+static unsigned fastwd_ms = 0; static pthread_mutex_t wd_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *fast_watchdog(void *arg) {        // FL_FASTWD=ms: restart as soon as no frame has completed for that long
+    (void)arg;
+    while (running) {
+        usleep(5000);
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = t_last_done;
+        if (paused || !last || inflight <= 0 || frames_done < fw_armed_at || now - last < (uint64_t)fastwd_ms * 1000000) continue;
+        if (pthread_mutex_trylock(&wd_mu)) continue;
+        if (t_last_done == last && !paused && running) {
+            stall_events++; fw_last_good = last; fw_restart_at = now;
+            printf("  !! USB stall #%d; fast watchdog restarting after %.0f ms without a frame\n", stall_events, (now - last) / 1e6); fflush(stdout);
+            fl_upd(R_PXCLK, 1u << 12, 1u << 12);
+            restart_stream();
+            t_last_done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);      // give the restart its own full window
+            fw_armed_at = frames_done + 30;                              // and half a second of good frames before it may fire again
+        }
+        pthread_mutex_unlock(&wd_mu);
     }
     return NULL;
 }
@@ -769,31 +767,21 @@ static unsigned finish_stream(uint16_t *o, unsigned n) {
     for (unsigned i = 0; i < n / 4; i++) q[i] = (q[i] >> 32) | (q[i] << 32);
     return n * 2;
 }
-static int wait_ticks = 0, tk_waiting = 0, stall_counted = 0;   // FL_WAIT=<seconds>: on a stall, watch the chip this long before restarting the stream
-static int lit_only = 0;                  // FL_LITERAL=1: compressed stream with every pixel as a literal (no runs): same bytes as raw, but through the chip's decompressor
-static int per_row = 0;                    // FL_ROWS=1: restart the run at every row (runs continue across rows)
-static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
-    static uint16_t line[1920 + 8];
-    uint16_t *o = (uint16_t *)dst;
-    unsigned n = 0, run = 0;
-    uint16_t first = 0, prev = 0, mask = match_mask[level];
-    for (unsigned y = 0; y < H; y++) {
-        const uint8_t *s = src + y * stride;
-        unsigned x = 0;
-        uint8_t nudge = row_dither ? row_nudge[y & 3] : 0;
-        uint8x8_t nv = vdup_n_u8(nudge);
-        for (; x + 8 <= W; x += 8) {                    // BGRA -> 0RRRRRGGGGGBBBBB
-            uint8x8x4_t p = vld4_u8(s + x * 4);
-            if (tint_on) { p.val[0] = sc8(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc8(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc8(p.val[2], vdup_n_u8(tint_r)); }
-            p.val[0] = vqadd_u8(p.val[0], nv); p.val[1] = vqadd_u8(p.val[1], nv); p.val[2] = vqadd_u8(p.val[2], nv);
-            uint16x8_t v = vshrq_n_u16(vshll_n_u8(p.val[2], 8), 1);
-            v = vsriq_n_u16(v, vshll_n_u8(p.val[1], 8), 6);
-            v = vsriq_n_u16(v, vshll_n_u8(p.val[0], 8), 11);
-            vst1q_u16(line + x, v);
-        }
-        for (; x < W; x++) line[x] = ((s[x*4+2] >> 3) << 10) | ((s[x*4+1] >> 3) << 5) | (s[x*4] >> 3);
-        x = 0;
-        if (per_row && run) { n = put_run(o, n, first, run); run = 0; }      // experiment: every row starts a fresh run
+// Byte budget, row by row (a USB 2 link cannot carry a busy picture at full detail, and a frame that arrives too
+// slowly goes black from that line down). A row that would exceed its share is sent with less horizontal
+// detail: blocks of 4, 8 or 16 pixels in one colour. Flat rows stay sharp and leave their share for later ones.
+static unsigned row_cap = 0;               // bytes per frame to stay within, 0 = off
+static void block_row(uint16_t *line, unsigned w, unsigned b) {
+    for (unsigned x = 0; x < w; x += b) {
+        unsigned e = x + b < w ? b : w - x, r = 0, g = 0, bl = 0;
+        for (unsigned i = 0; i < e; i++) { uint16_t p = line[x + i]; r += p >> 10; g += p >> 5 & 31; bl += p & 31; }
+        uint16_t avg = (uint16_t)((r / e) << 10 | (g / e) << 5 | (bl / e));
+        for (unsigned i = 0; i < e; i++) line[x + i] = avg;
+    }
+}
+static unsigned put_row(uint16_t *o, unsigned n, const uint16_t *line, unsigned *prun, uint16_t *pfirst, uint16_t *pprev, uint16_t mask) {
+    unsigned run = *prun, x = 0;
+    uint16_t first = *pfirst, prev = *pprev;
         while (x < W) {
             if (run) {
                 uint64_t first4 = first * 0x0001000100010001ull;
@@ -809,6 +797,40 @@ static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
             }
             first = line[x++]; run = 1; prev = first;
         }
+    *prun = run; *pfirst = first; *pprev = prev;
+    return n;
+}
+static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
+    static uint16_t line[1920 + 8];
+    uint16_t *o = (uint16_t *)dst;
+    unsigned n = 0, run = 0;
+    uint16_t first = 0, prev = 0, mask = match_mask[level];
+    unsigned share = row_cap / H;
+    int credit = (int)(row_cap / 4);            // a little in hand for the first rows
+    for (unsigned y = 0; y < H; y++) {
+        const uint8_t *s = src + y * stride;
+        unsigned x = 0;
+        uint8_t nudge = row_dither ? row_nudge[y & 3] : 0;
+        uint8x8_t nv = vdup_n_u8(nudge);
+        for (; x + 8 <= W; x += 8) {                    // BGRA -> 0RRRRRGGGGGBBBBB
+            uint8x8x4_t p = vld4_u8(s + x * 4);
+            if (tint_on) { p.val[0] = sc8(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc8(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc8(p.val[2], vdup_n_u8(tint_r)); }
+            p.val[0] = vqadd_u8(p.val[0], nv); p.val[1] = vqadd_u8(p.val[1], nv); p.val[2] = vqadd_u8(p.val[2], nv);
+            uint16x8_t v = vshrq_n_u16(vshll_n_u8(p.val[2], 8), 1);
+            v = vsriq_n_u16(v, vshll_n_u8(p.val[1], 8), 6);
+            v = vsriq_n_u16(v, vshll_n_u8(p.val[0], 8), 11);
+            vst1q_u16(line + x, v);
+        }
+        for (; x < W; x++) line[x] = ((s[x*4+2] >> 3) << 10) | ((s[x*4+1] >> 3) << 5) | (s[x*4] >> 3);
+        unsigned n0 = n, run0 = run; uint16_t first0 = first, prev0 = prev;
+        n = put_row(o, n, line, &run, &first, &prev, mask);
+        for (unsigned b = 4; row_cap && b <= 16 && (int)(n - n0) * 2 > credit; b *= 2) {       // over budget: redo the row coarser
+            block_row(line, W, b);
+            n = n0; run = run0; first = first0; prev = prev0;
+            n = put_row(o, n, line, &run, &first, &prev, mask);
+        }
+        credit += (int)share - (int)(n - n0) * 2;
+        if (credit > (int)(row_cap / 4)) credit = (int)(row_cap / 4);
     }
     if (run) n = put_run_end(o, n, first, run);
     unsigned size = finish_stream(o, n);
@@ -840,11 +862,21 @@ static unsigned finish_stream24(uint8_t *o, unsigned n) {
 // Pixels whose channels differ only in the lowest TOL_BITS bits count as equal, so smooth gradients form
 // runs. The run shows its first pixel, so the error is at most (2^TOL_BITS - 1) shades per channel.
 static int tol_bits = 2;
+static void block_row24(uint32_t *line, unsigned w, unsigned b) {
+    for (unsigned x = 0; x < w; x += b) {
+        unsigned e = x + b < w ? b : w - x, c0 = 0, c1 = 0, c2 = 0;
+        for (unsigned i = 0; i < e; i++) { uint32_t p = line[x + i]; c0 += p & 255; c1 += p >> 8 & 255; c2 += p >> 16 & 255; }
+        uint32_t avg = c0 / e | (c1 / e) << 8 | (c2 / e & 0xfe) << 16;
+        for (unsigned i = 0; i < e; i++) line[x + i] = avg;
+    }
+}
 static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
     static uint32_t line[1920 + 8];
     unsigned n = 0, run = 0;
     uint32_t first = 0, prev = 0;
     uint32_t ch = (0xffu << tol_bits) & 0xff, M = ch | ch << 8 | ch << 16;
+    unsigned share = row_cap / H;
+    int credit = (int)(row_cap / 4);
     for (unsigned y = 0; y < H; y++) {
         const uint8_t *s = src + y * stride;
         unsigned x = 0;
@@ -856,24 +888,8 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
         }
         for (; x < W; x++) line[x] = s[x*4] | (s[x*4+1] << 8) | ((s[x*4+2] & 0xfe) << 16);
         x = 0;
-        if (per_row && run) { n = put_run24(dst, n, first, run); run = 0; }  // experiment: every row starts a fresh run
-        if (lit_only) {                                                      // experiment: 1 = only literal units; 2 = every literal followed by a repeat count of 1 (same bytes, all runs)
-            if (lit_only == 3) {                                             // 3 = literals, plus one long run (500-1500 px) on 4 rows per frame, at moving positions
-                static unsigned frame_no = 0; if (y == 0) frame_no++;
-                unsigned i = 0, run_at = W + 1, L = 0;
-                if (y % 270 == frame_no % 270) { L = 500 + (frame_no * 37 + y) % 1001; run_at = (frame_no * 61 + y * 7) % (W - L - 1); }
-                while (i < W) {
-                    uint32_t px = line[i]; dst[n++] = px & 0xff; dst[n++] = (px >> 8) & 0xff; dst[n++] = ((px >> 17) & 0x7f) | 0x80;
-                    if (i == run_at) { dst[n++] = L & 0xff; dst[n++] = (L >> 8) & 0xff; dst[n++] = (L >> 16) & 0x7f; i += L + 1; } else i++;
-                }
-                continue;
-            }
-            for (unsigned i = 0; i < W; i += (lit_only == 2 ? 2 : 1)) {
-                uint32_t px = line[i]; dst[n++] = px & 0xff; dst[n++] = (px >> 8) & 0xff; dst[n++] = ((px >> 17) & 0x7f) | 0x80;
-                if (lit_only == 2) { dst[n++] = 1; dst[n++] = 0; dst[n++] = 0; }
-            }
-            continue;
-        }
+        unsigned n0 = n, run0 = run, b = 4; uint32_t first0 = first, prev0 = prev;
+    again:
         while (x < W) {
             if (run) {
                 uint64_t first2 = ((uint64_t)first << 32) | first;
@@ -888,6 +904,13 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
             }
             first = line[x++]; run = 1; prev = first;
         }
+        if (row_cap && b <= 16 && (int)(n - n0) > credit) {          // over budget: redo the row coarser (as in the 16-bit mode)
+            block_row24(line, W, b); b *= 2;
+            n = n0; run = run0; first = first0; prev = prev0; x = 0;
+            goto again;
+        }
+        credit += (int)share - (int)(n - n0);
+        if (credit > (int)(row_cap / 4)) credit = (int)(row_cap / 4);
     }
     if (run) n = put_run24_end(dst, n, first, run);
     return finish_stream24(dst, n);
@@ -913,7 +936,6 @@ static NSString *gpu_src = @
 "  for(uint i=0;i<4;i++){ uint3 v=px(t,uint2(x+i,y),c); uint n=bm[(y&3)*4+((x+i)&3)]; uint r=min(v.x+n/2,255u), g=min(v.y+n/4,255u), bb=min(v.z+n/2,255u);\n"
 "    u[i]=((r&0xf8)<<8)|((g&0xfc)<<3)|(bb>>3); }\n"
 "  uint base=gid*4; o[base]=u[2];o[base+1]=u[3];o[base+2]=u[0];o[base+3]=u[1]; }\n";
-static int gpu_wanted = 0, gpu_on = 0, gpu_check = 0, gpu_checked = 0, gpu_bad = 0;
 void fl_set_gpu(int on) { gpu_wanted = on; }
 static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565;
 static CVMetalTextureCacheRef gtc; static id<MTLBuffer> gbuf[NBUF];
@@ -938,7 +960,6 @@ static int gpu_setup(void) {
         gbuf[i] = [gdev newBufferWithBytesNoCopy:bufs[i] length:len options:MTLResourceStorageModeShared deallocator:nil];
         if (!gbuf[i]) return 0;
     }
-    if (gpu_check) gpu_scratch = malloc((size_t)W * H * 3 + 16);
     return 1;
 }
 static int gpu_convert(CVPixelBufferRef pb, int idx) {
@@ -983,13 +1004,6 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
         if (gpu_convert(pb, idx)) {
             buflen[idx] = frame_bytes; last_size = frame_bytes;
             uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt;
-            if (gpu_check && gpu_checked < 30 && gpu_scratch) {            // debug: compare with the CPU path byte for byte
-                CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-                convert(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), gpu_scratch);
-                CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-                if (memcmp(gpu_scratch, bufs[idx], frame_bytes)) gpu_bad++;
-                if (++gpu_checked == 30) { printf("GPU check: %d of 30 frames differ from the CPU conversion\n", gpu_bad); fflush(stdout); }
-            }
             buf_t[idx] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); buf_sent[idx] = 0;
             pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
             return;
@@ -1012,6 +1026,9 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
     cap_dead = 1;
 }
 @end
+
+// ---------------- test mode: replay made-up desktop pictures, no virtual display or capture ----------------
+#define REPLAY_N 90
 
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
@@ -1081,30 +1098,26 @@ void fl_stop(void) {
 unsigned fl_frame_size(void) { return last_size; }
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
-    if (!strcmp(want, "auto")) want = "1080p";
+    fl_present();                                           // reads the link speed
+    usb2 = link_speed > 0 && link_speed < LIBUSB_SPEED_SUPER;
+    if (!strcmp(want, "auto")) want = usb2 ? "720p" : "1080p";   // USB 2.0 links: 720p60 is the default
 
     if (format == FL_AUTO) {
-        fl_present();                                       // reads the link speed
         format = link_speed >= LIBUSB_SPEED_SUPER ? FL_RGB888 : FL_COMPRESSED;
         printf("link speed %s: using %s\n", link_speed >= LIBUSB_SPEED_SUPER ? "USB 3" : "USB 2 or unknown", format == FL_RGB888 ? "24-bit raw" : "compressed");
     }
     io_err = 0; dev_gone = 0; cap_dead = 0; running = 0; paused = 0; inflight = 0;
     frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0; tint_poll = 0;
-    memset(users, 0, sizeof users);
+    memset(users, 0, sizeof users); memset(buf_t, 0, sizeof buf_t); memset(buf_sent, 0, sizeof buf_sent);
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
+    fastwd_ms = compressed ? 60 : 0;   // stall watchdog: restart after 60 ms without a frame (compressed modes only) t_last_done = 0; fw_restart_at = 0; fw_armed_at = frames_done + 120;
     nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = depth_fixed ? depth_fixed : 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
-    if (getenv("FL_TOL")) tol_bits = atoi(getenv("FL_TOL"));
-    wait_ticks = getenv("FL_WAIT") ? atoi(getenv("FL_WAIT")) * 4 : 0;
-    if (getenv("FL_CAP")) { size_high = (unsigned)atoi(getenv("FL_CAP")); size_low = size_high / 5 * 4; printf("16-bit compressed size cap: %u bytes\n", size_high); }
-    lit_only = getenv("FL_LITERAL") ? atoi(getenv("FL_LITERAL")) : 0;
-    if (lit_only && compressed) printf("compressed stream: literal units only (no runs)\n");
-    per_row = getenv("FL_ROWS") != NULL && atoi(getenv("FL_ROWS")) > 0;
-    if (per_row && compressed) printf("compressed stream: every row starts a fresh run\n");
+    size_high = usb2 ? 560000u : 2000000u; size_low = usb2 ? 448000u : 900000u;   // a USB 2 link carries about 576 KB per frame at 60 Hz
+    row_cap = usb2 ? 520000u : 0;
     if (depth_fixed) printf("fixed queue depth: %d frames in flight\n", depth_fixed);
     bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER; init_dither();
     level = 0;
-    row_dither = getenv("FL_DITHER") != NULL;      // off by default: it doubled stalls in testing
     struct pll nominal; uint32_t c0 = 0;
     if (pll_calc(MIN_PIX * PREC, &nominal, &c0) >= PPM_MAX) FAIL("clock calculation failed");
 
@@ -1113,7 +1126,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     h = libusb_open_device_with_vid_pid(ctx, 0x1d5c, 0x2000);
     if (!h) FAIL("adapter not found (plugged in?)");
     st_h = 1;
-    io_on = io_wanted && !compressed && nch == 1 && !getenv("FL_LIBUSB_OUT") && iousb_open();
+    io_on = io_wanted && !compressed && nch == 1 && iousb_open();
     if (!io_on) {
         if (libusb_claim_interface(h, 0) || libusb_set_interface_alt_setting(h, 0, 1)) FAIL("cannot claim the adapter (another copy running?)");
         st_claimed = 1;
@@ -1130,22 +1143,21 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     fl_upd(R_I2C_SC, SC_DETECT_BITS, SC_DETECT_BITS);
     fl_upd(R_CTRL3, 1u << 10, 0);
     fl_upd(R_USB_LPM, (1u << 19) | (1u << 20), (1u << 19) | (1u << 20));
-    fl_upd(R_USB_CTRL, 1u << 17, 0);
     uint32_t id = i2c_dword(1, 0, 0);
     if (io_err) FAIL("USB register access failed");
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
     build_modes();
-    if (getenv("FL_LISTMODES")) {
-        for (int i = 0; i < navail; i++) printf("mode %-14s %ux%u @ %u Hz, %u kHz\n", avail[i].name, avail[i].hd, avail[i].vd, mode_hz(&avail[i]), avail[i].clock_khz);
-        FAIL("mode list printed; nothing was streamed");
-    }
     struct mode m = {0};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, want)) m = modes[i];
     for (int i = 0; i < navail && !m.name; i++) if (!strcmp(avail[i].name, want)) m = avail[i];
     if (!m.name) {                                            // a saved choice this monitor does not list
         printf("mode %s is not available on this monitor; using 1080p\n", want);
         for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, "1080p")) m = modes[i];
+    }
+    if (usb2 && m.hd * m.vd > USB2_MAX_PIXELS) {            // the saved choice stays: it applies again on a USB 3 port
+        printf("USB 2 link: %s does not fit, using 720p\n", m.name);
+        for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, "720p")) m = modes[i];
     }
     cur_mode = m.name; cur_hz = mode_hz(&m);
     W = m.hd; H = m.vd; frame_bytes = ((W * H * bpp) + 7) & ~7u;
@@ -1165,21 +1177,13 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
                   : compressed ? finish_stream((uint16_t *)bufs[i], put_run_end((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
     }
     last_size = buflen[0];
-    gpu_check = getenv("FL_GPU_CHECK") != NULL;
     gpu_on = gpu_wanted && !compressed && (bpp == 3 || (bpp == 2 && dither));
     if (gpu_on) {
         if (gpu_setup()) printf("GPU conversion on (%s)\n", bpp == 3 ? "24-bit" : "16-bit dithered");
         else { gpu_teardown(); printf("GPU setup failed; using the CPU\n"); }
         fflush(stdout);
     }
-    gpu_checked = gpu_bad = 0;
 
-    if (getenv("FL_EDID_SERIAL"))edid.serial = (unsigned)strtoul(getenv("FL_EDID_SERIAL"), NULL, 0);
-    if (getenv("FL_EDID_NOSIZE")) edid.mm_w = edid.mm_h = 0;
-    if (getenv("FL_EDID_VENDOR")) edid.vendor = (unsigned)strtoul(getenv("FL_EDID_VENDOR"), NULL, 0);
-    if (getenv("FL_EDID_NONAME")) edid.name[0] = 0;
-    if (getenv("FL_EDID_PRODUCT")) edid.product = (unsigned)strtoul(getenv("FL_EDID_PRODUCT"), NULL, 0);
-    if (getenv("FL_NOEDID")) { edid.valid = 0; printf("FL_NOEDID: using a generic monitor identity\n"); }
     set_pll(&modepll);
     fl_wr(R_HS1, (m.hd << 16) | m.ht);
     fl_wr(R_HS2, ((m.hse - m.hss) << 16) | (m.ht - m.hss + 1));
@@ -1195,7 +1199,6 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         fl_upd(R_PXCLK, 1u << 24, 1u << 24);            // hardware decompression
     } else if (bpp == 2) fl_upd(R_PXCLK, 1u << 6, 1u << 6);   // RGB565 wire format
     fl_upd(R_PXCLK, 1u << 7, 1u << 7);
-    if (getenv("FL_PX_SET")) { uint32_t b = (uint32_t)strtoul(getenv("FL_PX_SET"), NULL, 16); fl_upd(R_PXCLK, b, b); printf("experiment: extra bits 0x%08x set in the pixel clock register -> 0x%08x\n", b, fl_rd(R_PXCLK)); }
     fl_upd(R_ACLK, (1u << 29) | (1u << 27) | (1u << 28) | (1u << 24), (1u << 28) | (1u << 24));
     fl_upd(0x801C, 0x3FFF0000, 0);
     fl_upd(R_USB_LPM, 1u << 13, 1u << 13);
@@ -1211,8 +1214,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     running = 1;
     chip_events_start();
     raise_libusb_thread();
-    if (chipdiag && intr_claimed) { diag_801c = fl_rd(0x801C); printf("chip status 0x8000 = 0x%08x, 0x801C = 0x%08x (at start)\n", fl_rd(0x8000), diag_801c); fflush(stdout); }
     if (pthread_create(&events_thread, NULL, events, NULL)) FAIL("cannot start the USB thread");
+    if (fastwd_ms) { pthread_t wt; if (pthread_create(&wt, NULL, fast_watchdog, NULL)) FAIL("cannot start the fast watchdog"); pthread_detach(wt); printf("fast watchdog: restart after %u ms without a frame\n", fastwd_ms); }
     st_thread = 1;
     for (int i = 0; i < nslots; i++) {
         slots[i].parked = i >= active_slots;
@@ -1234,9 +1237,10 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     it_upd(0x0F, 1u << 4, 0);
     it_upd(0xC1, 0x01, 0);
     it_wr(0xC6, 0x03);
-    if (audio_on) { audio_setup(m.name); usleep(1500000); audio_report(); if (getenv("FL_AUDIO_SWEEP")) { pthread_t th; pthread_create(&th, NULL, audio_sweep, NULL); pthread_detach(th); } }
+    if (audio_on) { audio_setup(m.name); usleep(1500000); audio_report(); }
     if (io_err) FAIL("USB register access failed (bridge setup)");
     printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
+
 
     // virtual display + capture
     static unsigned bad_ident[3]; static int bad_ident_set = 0;     // a monitor identity macOS refused to offer for capture (some TVs)
@@ -1252,12 +1256,11 @@ retry_virtual_display:;
         d.sizeInMillimeters = edid.mm_w ? CGSizeMake(edid.mm_w, edid.mm_h) : CGSizeMake(509, 286);
         BOOL real_ident = edid.valid && !generic_ident;       // the monitor's own vendor/product/serial (colour profiles key on them)
         d.vendorID = real_ident ? edid.vendor : 0x1d5c; d.productID = real_ident ? edid.product : 0x2000; d.serialNum = real_ident ? edid.serial : 1;
-        if (edid.valid && !getenv("FL_EDID_NOPRIM") && [d respondsToSelector:@selector(setRedPrimary:)]) {
+        if (edid.valid && [d respondsToSelector:@selector(setRedPrimary:)]) {
             d.redPrimary = CGPointMake(edid.prim[0], edid.prim[1]); d.greenPrimary = CGPointMake(edid.prim[2], edid.prim[3]);
             d.bluePrimary = CGPointMake(edid.prim[4], edid.prim[5]); d.whitePoint = CGPointMake(edid.prim[6], edid.prim[7]);
         }
         d.queue = dispatch_get_main_queue();
-        if (getenv("FL_EDIDINFO")) printf("virtual display identity: '%s' vendor 0x%x product 0x%x serial 0x%x size %.0fx%.0f mm primaries %s\n", d.name.UTF8String, d.vendorID, d.productID, d.serialNum, d.sizeInMillimeters.width, d.sizeInMillimeters.height, (edid.valid && !getenv("FL_EDID_NOPRIM")) ? "yes" : "default");
         vd = [[CGVirtualDisplay alloc] initWithDescriptor:d];
         CGVirtualDisplaySettings *vs = [[CGVirtualDisplaySettings alloc] init];
         vs.hiDPI = 0;
@@ -1332,13 +1335,8 @@ retry_virtual_display:;
 
 // ---------------- watchdog ----------------
 static unsigned long tk_last = 0;
+static int stall_counted = 0;
 static int tk_stalled = 0, tk_attempts = 0;
-static void log_chip_regs(const char *what) {
-    io_err = 0;
-    uint32_t a = fl_rd(0x8000), b = fl_rd(0x801C), c = fl_rd(R_PXCLK), d = fl_rd(R_ACLK);
-    printf("  %s: 0x8000=0x%08x 0x801C=0x%08x PXCLK=0x%08x ACLK=0x%08x%s\n", what, a, b, c, d, io_err ? " (register read failed)" : "");
-    io_err = 0;
-}
 
 
 // Night Shift is not applied through the gamma tables, so ask CoreBrightness. Returns per-channel gains (1 = no tint).
@@ -1430,59 +1428,6 @@ static void report_late(void) {              // runs on the engine thread: print
     for (; chip_printed < chip_n; chip_printed++) { struct chip_ev e = chip_ring[chip_printed % 64]; printf("chip event: byte 0x%02x (%lu so far)\n", e.byte, chip_total); }
     fflush(stdout);
 }
-// ---- chip diagnostics (FL_CHIPDIAG / FL_STARVE): do the chip's own reports ever show up, and what do its status registers say?
-static unsigned diag_seen = 0, diag_ticks = 0;
-static void starve_once(void) {
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    printf("starve test: stopping new frames\n"); fflush(stdout);
-    paused = 1;
-    for (int i = 0; i < 100 && inflight > 0; i++) usleep(5000);
-    uint64_t drained = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    usleep(150000);
-    uint64_t idle = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    paused = 0;
-    for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
-    printf("starve test: the queue drained in %.0f ms, then the link sat idle for %.0f ms; resumed\n", (drained - t0) / 1e6, (idle - drained) / 1e6);
-    fflush(stdout);
-}
-// Which display events happen when it flickers? Log changes to the display layout, the display the Dock is on and any
-// full-screen window (the logs otherwise say nothing about the Dock or a video going full screen).
-static char ev_sig[600];
-static void events_poll(void) {
-    uint32_t ids[8], cnt = 0; CGGetActiveDisplayList(8, ids, &cnt);
-    char sig[600]; int n = 0; sig[0] = 0;
-    CGRect bd[8];
-    for (uint32_t i = 0; i < cnt; i++) {
-        bd[i] = CGDisplayBounds(ids[i]);
-        n += snprintf(sig + n, sizeof sig - n, "display %u %.0fx%.0f at %.0f,%.0f%s%s; ", ids[i], bd[i].size.width, bd[i].size.height, bd[i].origin.x, bd[i].origin.y,
-                      CGDisplayIsMain(ids[i]) ? " (main)" : "", CGDisplayIsInMirrorSet(ids[i]) ? " (mirrored)" : "");
-    }
-    CFArrayRef wl = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
-    for (CFIndex i = 0; wl && i < CFArrayGetCount(wl) && n < 520; i++) {
-        NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wl, i);
-        CGRect r; if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
-        NSString *owner = w[(id)kCGWindowOwnerName]; int layer = [w[(id)kCGWindowLayer] intValue];
-        for (uint32_t k = 0; k < cnt; k++) {
-            if (layer == 0 && CGRectEqualToRect(r, bd[k]) && ![owner isEqualToString:@"Window Server"])
-                n += snprintf(sig + n, sizeof sig - n, "full-screen window of %s on display %u; ", owner.UTF8String, ids[k]);
-            if ([owner isEqualToString:@"Dock"] && layer > 0 && r.size.width > 100 && r.size.width < bd[k].size.width && r.size.height < 200 && CGRectContainsPoint(bd[k], CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r))))
-                n += snprintf(sig + n, sizeof sig - n, "Dock on display %u; ", ids[k]);
-        }
-    }
-    if (wl) CFRelease(wl);
-    if (strcmp(sig, ev_sig)) { snprintf(ev_sig, sizeof ev_sig, "%s", sig); printf("screen event: %s\n", sig); fflush(stdout); }
-}
-static void diag_poll(void) {
-    if (!chipdiag && !starve_test) return;
-    events_poll();
-    diag_ticks++;
-    if (chipdiag && intr_claimed && !io_err) {
-        uint32_t v = fl_rd(0x801C);
-        if (v != diag_801c) { printf("chip 0x801C changed: 0x%08x -> 0x%08x\n", diag_801c, v); diag_801c = v; fflush(stdout); }
-        if (chip_n != diag_seen) { diag_seen = chip_n; printf("chip status 0x8000 after an event = 0x%08x\n", fl_rd(0x8000)); fflush(stdout); }
-    }
-    if (starve_test && diag_ticks >= 40 && (diag_ticks - 40) % 80 == 0 && running && !paused) starve_once();
-}
 // A stall: save the frame that was stuck, so it can be looked at or replayed.
 static void dump_stalled(int n) {
     if (!compressed || n > 8) return;
@@ -1509,7 +1454,6 @@ static void periodic_summary(void) {      // one line every 5 minutes: how often
 static void adapt_buffering(void) {
     report_late();
     periodic_summary();
-    diag_poll();
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (late_events != adapt_seen) {
         adapt_seen = late_events; adapt_calm = now;
@@ -1525,7 +1469,7 @@ int fl_tick(void) {
     if (!running) return 0;
     adapt_buffering();
     ++tint_poll;
-    update_tint();                                        // every 250 ms: Night Shift slider changes follow almost at once
+    update_tint();
     if (tint_poll > 12 && tint_poll % 4 == 1 && vdisplay) {      // did the user pick another resolution in Displays settings?
         CGDisplayModeRef dm = CGDisplayCopyDisplayMode(vdisplay.displayID);
         if (dm) {
@@ -1540,23 +1484,11 @@ int fl_tick(void) {
     if (dev_gone) return -1;
     if (cap_dead) return -2;
     if (frames_done != tk_last) {
-        if (tk_waiting) { printf("  stall ended by itself after about %d ms with no restart\n", tk_stalled * 250); log_chip_regs("chip after recovery"); fflush(stdout); tk_waiting = 0; }
         if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
         tk_last = frames_done; tk_stalled = 0; tk_attempts = 0;
         return 0;
     }
     tk_stalled++;
-    if (wait_ticks && tk_stalled == 2 && !tk_attempts) {
-        stall_events++; tk_waiting = 1;
-        printf("  !! USB stall #%d; watching the chip for %d s before restarting\n", stall_events, wait_ticks / 4); dump_stalled(stall_events);
-        log_chip_regs("chip at stall"); fflush(stdout);
-        return 0;
-    }
-    if (tk_waiting && tk_stalled < 2 + wait_ticks) {
-        if ((tk_stalled - 2) % 4 == 0) { char w[48]; snprintf(w, sizeof w, "chip %d s into the stall", (tk_stalled - 2) / 4); log_chip_regs(w); fflush(stdout); }
-        return 0;
-    }
-    if (tk_waiting) { tk_waiting = 0; printf("  no recovery in %d s; restarting the stream\n", wait_ticks / 4); log_chip_regs("chip before restart"); stall_counted = 1; }
     if (tk_stalled >= 2 && (tk_stalled - 2) % 4 == 0 && tk_attempts < 8) {
         if (!tk_attempts && !stall_counted) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); }
         stall_counted = 0;
@@ -1564,7 +1496,7 @@ int fl_tick(void) {
         io_err = 0;
         fl_upd(R_PXCLK, 1u << 12, 1u << 12);     // clear the line-buffer flags
         if (io_err) return -1;
-        restart_stream();
+        pthread_mutex_lock(&wd_mu); restart_stream(); pthread_mutex_unlock(&wd_mu);
         fflush(stdout);
     }
     if (tk_stalled > 80) return -2;               // 20 s without a frame: ask for a full restart

@@ -1,9 +1,7 @@
 // usbdisplay: command-line front end for the FL2000 engine.
 // Usage: usbdisplay [seconds] [480p|720p|1080p]      (defaults: 3600, 1080p)
 // Default is the compressed format.
-// Env:   FL_RGB565=1  raw 16-bit, dithered
-//        FL_RGB888=1  raw 24-bit (flickers at 1080p; fine at 720p)
-//        FL_VERBOSE=1   print every register write
+// Same defaults as the menu-bar app: compressed format, adaptive buffering, GPU conversion, IOUSBHost for raw frames.
 #import <Foundation/Foundation.h>
 #include <sys/resource.h>
 #include <signal.h>
@@ -16,19 +14,17 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         int secs = argc > 1 ? atoi(argv[1]) : 3600;
         const char *mode = argc > 2 ? argv[2] : "1080p";
-        fl_set_verbose(getenv("FL_VERBOSE") != NULL);
+        fl_set_verbose(0);
         signal(SIGINT, on_sigint);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             char err[256] = "";
-            fl_set_buffering(getenv("FL_ADAPT") ? 2 : getenv("FL_DEEP") != NULL);
-            if (getenv("FL_CHUNKS")) fl_set_chunks(atoi(getenv("FL_CHUNKS")));
-            fl_set_gpu(getenv("FL_GPU") != NULL);
-            fl_set_depth(getenv("FL_DEPTH") ? atoi(getenv("FL_DEPTH")) : 0);
-            fl_set_libusb_rt(getenv("FL_LIBUSB_RT") != NULL);
-            fl_set_audio(getenv("FL_AUDIO") != NULL);
-            fl_set_chipdiag(getenv("FL_CHIPDIAG") != NULL);
-            fl_set_starve(getenv("FL_STARVE") != NULL);
-            enum fl_format fmt = getenv("FL_C24") ? FL_COMPRESSED24 : getenv("FL_RGB888") ? FL_RGB888 : getenv("FL_RGB565") ? FL_RGB565_DITHER : FL_COMPRESSED;
+            fl_set_buffering(2);      // adaptive, as the app
+            fl_set_gpu(1);
+            fl_set_iousb(1);
+            fl_set_depth(0);          // adaptive
+            fl_set_libusb_rt(1);
+            fl_set_audio(0);
+            enum fl_format fmt = FL_AUTO;   // USB 3.0: raw 24-bit; USB 2.0: compressed (as the app)
             if (fl_start(mode, fmt, err, sizeof err)) {
                 fprintf(stderr, "failed: %s\n", err);
                 exit(2);

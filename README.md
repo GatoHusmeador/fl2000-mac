@@ -8,7 +8,7 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Status: beta (0.4.4).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
+> **Status: beta (0.4.5).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
 > our USB library's thread being scheduled late and is fixed in 0.4.1 (see [Still being worked on](#still-being-worked-on)).
 > Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
@@ -61,7 +61,7 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 ## The menu-bar app
 
 - Starts the extra display when the adapter is plugged in and reconnects after it is unplugged and replugged.
-- **Picture format is automatic:** plain **24-bit** on a USB 3 link, compressed on USB 2.
+- **Picture format is automatic:** plain **24-bit** on a USB 3 link (1080p60). On a USB 2.0 link (a USB 2.0 cable or hub) the app uses compressed **720p60** by default; 800x600 and 1080p30 are also offered. 1080p60 needs USB 3. If the link stalls, the app restarts the stream within about 100 ms.
 - **Resolution is chosen in System Settings > Displays** like any monitor (1080p, 720p and 640x480, plus the other
   progressive modes the monitor's EDID lists, up to 1920x1080 and 75 Hz; the app follows within a couple of seconds).
 - The display is named and identified from the monitor's own **EDID** (name, size, colour primaries), so macOS treats it
@@ -80,16 +80,12 @@ deep queue, false = always the short queue with about 30 ms less delay but more 
 ## Command line
 
 ```sh
-./usbdisplay                      # 1080p compressed until Ctrl-C (default 1 hour)
+./usbdisplay                      # 1080p until Ctrl-C (default 1 hour); raw 24-bit on USB 3, compressed on USB 2.0
 ./usbdisplay 300 720p             # 5 minutes at 720p
-FL_RGB565=1 ./usbdisplay          # raw 16-bit, dithered
-FL_RGB888=1 ./usbdisplay          # raw 24-bit
-FL_RGB888=1 FL_GPU=1 ./usbdisplay # raw 24-bit converted on the GPU (the app does this by default)
 ```
 
-Quit the app first; only one program can hold the adapter. Debug variables: `FL_TRACE` (report late frames),
-`FL_VERBOSE` (print every register write), `FL_DITHER` (experimental row dithering in compressed mode), `FL_GPU_CHECK`
-(compare the first 30 GPU frames with the CPU conversion byte for byte), `FL_CHUNKS`, `FL_ADAPT`, `FL_DEEP`, `FL_TOL`.
+Quit the app first; only one program can hold the adapter. The command line uses the app's defaults; the app's hidden
+settings are in the section above.
 
 `tools/` has small helpers: `probe` (dump USB descriptors), `i2c_id` (read the HDMI bridge ID),
 `nightshade_status` (read Night Shift state through the private CoreBrightness API), `virtual_display_test`.
@@ -173,9 +169,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - **DDC/CI input switching**, so the app can tell a daisy-chained monitor to show its HDMI input. Blocked: no way found
   yet to do it through this adapter (see issue #2).
 - **Less mouse lag:** start with a shorter frame queue (issue #17).
-- **USB 2.0:** a test on a USB 2.0 hub.
-- **Compressed stalls:** test whether limiting run lengths removes them, then capture and replay a stalling frame to find
-  the trigger. A watchdog ships regardless.
+- **USB 2.0:** longer live tests on a USB 2.0 cable or hub, and the GPU encoder (below).
+- **Compressed stalls on USB 3:** not planned. The adapter's USB 3 handshake can lock up while compressed data is streamed (see issues #5 and #18). Compression ships on USB 2.0 only, with the fast stall watchdog.
 - **GPU encoding** for the compressed formats, for USB 2.0.
 - **Updates:** an end-to-end test of Install Update, with the next release as the test.
 - Work out what the chip's interrupt reports mean, and use them to react (for example step down to 16-bit when the

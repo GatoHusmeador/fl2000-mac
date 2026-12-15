@@ -27,8 +27,6 @@ void fl_jitter_stats(unsigned long *over20);                        // completio
 void fl_set_audio(int on);                                         // experimental: HDMI signalling + audio setup (needs sound playing to the adapter's USB audio device)
 void fl_set_libusb_rt(int on);                                   // give libusb's own thread real-time scheduling
 void fl_latency_stats(double *avg_ms, double *max_ms, unsigned long *n);   // capture -> transfer done, since the last call
-void fl_set_chipdiag(int on);
-void fl_set_starve(int on);
 
 // 1 (default) = send raw frames through IOUSBHost (less CPU); 0 = libusb. Takes effect at the next fl_start().
 void fl_set_iousb(int on);

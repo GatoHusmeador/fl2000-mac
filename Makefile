@@ -42,3 +42,12 @@ tools/nightshade_status: tools/nightshade_status.m
 
 clean:
 	rm -rf usbdisplay engine.o $(APP) tools/probe tools/i2c_id tools/nightshade_status
+
+# Quick gate before a release (see TESTING.md): builds with warnings as errors,
+# and refuses test switches in the release code.
+check: engine.o usbdisplay
+	clang -c -fobjc-arc -O2 -Wall -Werror $(INC) engine.m -o /dev/null
+	clang -fobjc-arc -O2 -Wall -Werror $(INC) -fsyntax-only cli.m
+	@if grep -n 'getenv("FL_' engine.m cli.m; then echo "check: test switches found in release code"; exit 1; fi
+	@if [ -f tools/private-words.txt ] && git grep -n -i -f tools/private-words.txt -- . ':!tools/private-words.txt' ; then echo "check: a private word is in a tracked file"; exit 1; fi
+	@echo "check: OK"
