@@ -675,7 +675,7 @@ static void restart_stream(void) {
         return;
     }
     for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_cancel_transfer(slots[i].frame[k]); libusb_cancel_transfer(slots[i].zlp); }
-    for (int i = 0; i < 50 && inflight > 0; i++) usleep(20000);
+    for (int i = 0; i < 1000 && inflight > 0; i++) usleep(1000);
     // where did each in-flight frame stop? (status 0 = completed, 3 = cancelled; bytes the host controller moved before the cancel)
     printf("  stall state:");
     for (int i = 0; i < active_slots && i < nslots; i++) {
@@ -1292,14 +1292,21 @@ retry_virtual_display:;
     usleep(500000);
 
     __block SCDisplay *target = nil; __block NSError *serr = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     unsigned vid = vd.displayID;
-    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *e) {
-        serr = e;
-        for (SCDisplay *dd in c.displays) if (dd.displayID == vid) target = dd;
-        dispatch_semaphore_signal(sem);
-    }];
-    if (wait_sem(sem, 10)) FAIL("timed out asking macOS for the displays (Screen Recording permission?)");
+    // macOS can take a while to offer a new display, and the Screen Recording / display-choice popup may be on screen:
+    // ask again for up to 30 s before giving up.
+    for (int attempt = 0; attempt < 30; attempt++) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *e) {
+            serr = e;
+            for (SCDisplay *dd in c.displays) if (dd.displayID == vid) target = dd;
+            dispatch_semaphore_signal(sem);
+        }];
+        if (wait_sem(sem, 10)) FAIL("timed out asking macOS for the displays (Screen Recording permission?)");
+        if (target || serr) break;
+        if (attempt == 0) { printf("waiting for macOS to offer the virtual display (if a display choice pops up, pick Extend Display)\n"); fflush(stdout); }
+        usleep(1000000);
+    }
     if (!serr && !target && edid.valid && !generic_ident) {
         printf("macOS did not offer the virtual display under this monitor's own vendor/product/serial; retrying with a generic one\n"); fflush(stdout);
         bad_ident[0] = edid.vendor; bad_ident[1] = edid.product; bad_ident[2] = edid.serial; bad_ident_set = 1; generic_ident = 1;

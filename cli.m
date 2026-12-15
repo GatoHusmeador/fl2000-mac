@@ -1,5 +1,5 @@
 // usbdisplay: command-line front end for the FL2000 engine.
-// Usage: usbdisplay [seconds] [480p|720p|1080p]      (defaults: 3600, 1080p)
+// Usage: usbdisplay [seconds] [mode] [c24]      (defaults: 3600, 1080p; c24 = compressed 24-bit)
 // Default is the compressed format.
 // Same defaults as the menu-bar app: compressed format, adaptive buffering, GPU conversion, IOUSBHost for raw frames.
 #import <Foundation/Foundation.h>
@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
             fl_set_depth(0);          // adaptive
             fl_set_libusb_rt(1);
             fl_set_audio(0);
-            enum fl_format fmt = FL_AUTO;   // USB 3.0: raw 24-bit; USB 2.0: compressed (as the app)
+            enum fl_format fmt = argc > 3 && !strcmp(argv[3], "c24") ? FL_COMPRESSED24 : FL_AUTO;   // default as the app; "c24" = compressed 24-bit
             if (fl_start(mode, fmt, err, sizeof err)) {
                 fprintf(stderr, "failed: %s\n", err);
                 exit(2);
