@@ -1313,6 +1313,19 @@ static void check_link(void) {
     chk_at = now; chk_frames = frames_done; chk_stalls = stall_events;
 }
 
+// The black frames sent until the first capture, for a USB 2 link. A plain black frame compresses to a few bytes, and
+// the chip stalls when real frames of hundreds of KB suddenly follow, so these are written in short runs to be about as
+// big as a real one.
+#define USB2_START_BYTES 500000u
+static unsigned black_stream(uint8_t *o) {
+    unsigned total = W * H, unit = comp24 ? 6 : 4;          // bytes for one literal and its repeat count
+    unsigned run = (total * unit + USB2_START_BYTES - 1) / USB2_START_BYTES, p = 0, n = 0;
+    if (run < 2) run = 2;
+    for (; p + run < total; p += run) n = comp24 ? put_run24(o, n, 0, run) : put_run((uint16_t *)o, n, 0, run);
+    return comp24 ? finish_stream24(o, put_run24_end(o, n, 0, total - p))
+                  : finish_stream((uint16_t *)o, put_run_end((uint16_t *)o, n, 0, total - p));
+}
+
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
     fl_present();                                           // reads the link speed
     usb2 = link_speed > 0 && link_speed < LIBUSB_SPEED_SUPER;
@@ -1393,7 +1406,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
             memset(bufs[i], 0, frame_bytes);
         }
         else { size_t bl = ((size_t)W * H * 3 + 16 + 16383) & ~(size_t)16383; if (posix_memalign((void **)&bufs[i], 16384, bl)) FAIL("out of memory"); memset(bufs[i], 0, bl); }
-        buflen[i] = comp24 ? finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H))
+        buflen[i] = usb2 && compressed ? black_stream(bufs[i])
+                  : comp24 ? finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H))
                   : compressed ? finish_stream((uint16_t *)bufs[i], put_run_end((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
     }
     last_size = buflen[0];
