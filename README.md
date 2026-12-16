@@ -39,7 +39,6 @@ No kext or DriverKit extension, no reduced security needed.
 ## Not finished
 
 - **Slow USB paths.** A path too slow even for 720p still fails; there is no compressed last resort yet (#22).
-- **USB 2.0** has one short stall just after start-up (#19), and has had less testing than USB 3.
 - **Compressed 24-bit on USB 3** (hidden setting) can stall: the chip stops taking data until the stream is restarted. The
   app restarts it within about 100 ms (#5, #18).
 - **A macOS prompt** about files on a removable volume appears at start-up, from the adapter's installer drive (#21).
@@ -182,7 +181,7 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 ## Planned
 
 - Fall back automatically on paths too slow for uncompressed video (#22).
-- Fix the start-up stall on USB 2.0 (#19) and the removable-volume prompt (#21).
+- Fix the removable-volume prompt (#21).
 - Standard update notifications (#20).
 - GPU encoding for the compressed formats (#6).
 - Work out what the chip's interrupt reports mean (#10).
