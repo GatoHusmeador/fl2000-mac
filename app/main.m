@@ -18,7 +18,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property AppState state;
 @property(copy) NSString *message;
 @property int ticks, holdoff;                      // holdoff counts 250 ms ticks
-@property BOOL sleeping, askedForAccess;
+@property BOOL sleeping, askedForAccess, weakLink;
 @end
 
 static NSArray *kModes, *kColourTitles;
@@ -117,7 +117,7 @@ static NSArray *kModes, *kColourTitles;
         AppState st = self.state; NSString *msg = self.message;
         NSString *line, *sym = @"running";
         switch (st) {
-            case StRunning:  line = [NSString stringWithFormat:@"Streaming %s", fl_current_mode()]; break;
+            case StRunning:  line = self.weakLink ? @"Weak connection: sending 720p to the screen" : [NSString stringWithFormat:@"Streaming %s", fl_current_mode()]; break;
             case StStarting: line = @"Starting…"; break;
             case StWaiting:  line = @"Waiting for the adapter (plug it in)"; sym = @"waiting"; break;
             case StDisabled: line = @"Off"; sym = @"off"; break;
@@ -326,6 +326,7 @@ static void failAlert(NSString *what, NSString *why) {
     self.ticks++;
     if (self.state == StRunning) {
         int r = fl_tick();
+        if (self.weakLink != (fl_weak_link() != 0)) { self.weakLink = fl_weak_link() != 0; [self refreshUI]; }
         // No fl_present() poll here: enumerating USB while streaming disturbs the adapter. Unplugging is
         // detected from the transfer errors (fl_tick returns -1).
         if (r) {

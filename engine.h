@@ -45,6 +45,10 @@ const char *fl_requested_mode(void);
 // Returns 0 on success; otherwise -1 with a message in err, and everything is cleaned up.
 int fl_start(const char *mode, enum fl_format format, char *err, size_t errlen);
 
+// 1 while the link is too slow for 1080p60 and 720p is being sent to the screen instead (macOS still sees 1080p).
+// The engine only steps down; the next fl_start() checks the link again.
+int fl_weak_link(void);
+
 // Size in bytes of the most recently prepared frame.
 unsigned fl_frame_size(void);
 

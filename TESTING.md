@@ -29,6 +29,7 @@ Record the result of each in the release notes or the issue.
 | H8 | Quit from the menu | No orphan processes; the adapter can start again |
 | H9 | USB 3.0, 1080p60 raw, 5 minutes of normal use | A few late frames a minute at most; the queue starts at 2 and settles |
 | H10 | Turn Night Shift on and move its slider | The adapter's screen follows and matches the other displays by eye |
+| H11 | USB 3.0 through a slow path (some USB-C converters or docks), 1080p | `link check:` below 57, then `weak link: sending 1280x720`; macOS still shows 1080p; sound plays |
 
 Watch the TV while H2 runs: a stall should look like a short flicker, not a long black screen.
 
