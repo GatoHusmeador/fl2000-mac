@@ -37,6 +37,8 @@ This repo is a macOS driver and menu-bar app for the FL2000 USB 3.0 to HDMI adap
 - Windows driver files, disassembly and USB captures stay out of the repo and out of issues.
 - Fresco's GPL Linux driver may be quoted, with credit.
 
+`tools/check-content.sh` (run by `make check`) rejects other file types, binaries, incompatible licence notices, decompiler names and new libraries. It cannot tell where hand-written code came from, so that stays your responsibility.
+
 ## Public text (commits, PRs, issues, README)
 
 - No hostnames, machine names, IP addresses, email addresses or personal details.
