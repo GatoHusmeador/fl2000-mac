@@ -398,12 +398,14 @@ static void set_pll(const struct pll *p) {
 static unsigned W, H, frame_bytes, bpp = 2;
 static int compressed = 1, comp24 = 0;
 // Buffering: 0 = short queue, 1 = deep queue, 2 = adaptive (starts at level 1, deepens on late frames, relaxes when calm).
-// "level" 0..2 means 4..6 transfer slots in flight and a capture queue of 3..5. All 6 slots are always allocated.
+// "level" 0..4 means 2..6 transfer slots in flight (adaptive starts at 2, short = 4, deep = 6). All slots are always allocated.
+static unsigned frames_for_level(int n) { return 2 + (unsigned)n; }
+static int capture_depth_for_level(int n) { return n + 1 < 3 ? 3 : n + 1; }   // capture queue: one less than the frames in flight, at least 3
 static volatile uint64_t enc_ns, enc_n, enc_max;           // time spent converting/encoding frames
 void fl_encode_stats(double *avg_ms, double *max_ms, unsigned long *frames) {
     uint64_t n = enc_n; if (avg_ms) *avg_ms = n ? enc_ns / 1e6 / n : 0; if (max_ms) *max_ms = enc_max / 1e6; if (frames) *frames = n; enc_ns = enc_n = enc_max = 0;
 }
-static int nslots = 6, buf_mode = 1, buf_level = 2;
+static int nslots = 6, buf_mode = 1, buf_level = 4;
 static volatile int active_slots = 6;
 static volatile unsigned long late_events;
 struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long cap; uint64_t at; unsigned long seq; };
@@ -1112,7 +1114,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
     fastwd_ms = compressed ? 60 : 0;   // stall watchdog: restart after 60 ms without a frame (compressed modes only) t_last_done = 0; fw_restart_at = 0; fw_armed_at = frames_done + 120;
-    nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = depth_fixed ? depth_fixed : 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
+    nslots = SLOTS; buf_level = buf_mode == 2 ? 0 : buf_mode ? 4 : 2; active_slots = depth_fixed ? depth_fixed : (int)frames_for_level(buf_level); late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     size_high = usb2 ? 560000u : 2000000u; size_low = usb2 ? 448000u : 900000u;   // a USB 2 link carries about 576 KB per frame at 60 Hz
     row_cap = usb2 ? 520000u : 0;
     if (depth_fixed) printf("fixed queue depth: %d frames in flight\n", depth_fixed);
@@ -1319,7 +1321,7 @@ retry_virtual_display:;
     SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = W; cfg.height = H; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
-    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = 3 + buf_level; cfg.showsCursor = YES; scfg = cfg;
+    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = capture_depth_for_level(buf_level); cfg.showsCursor = YES; scfg = cfg;
     cap = [[Cap alloc] init];
     stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
     NSError *e2 = nil;
@@ -1391,8 +1393,8 @@ static void update_tint(void) {
 
 // Adaptive buffering: a late frame is a visible flash, so deepen the queue at once and relax after 90 quiet seconds.
 static void set_level(int n) {
-    buf_level = n; active_slots = 4 + n;
-    scfg.queueDepth = 3 + n;
+    buf_level = n; active_slots = (int)frames_for_level(n);
+    scfg.queueDepth = capture_depth_for_level(n);
     [stream updateConfiguration:scfg completionHandler:^(NSError *e) { if (e) printf("could not change the capture queue: %s\n", e.localizedDescription.UTF8String); }];
 }
 static void report_late(void) {              // runs on the engine thread: printing from the USB thread could delay it
@@ -1464,9 +1466,9 @@ static void adapt_buffering(void) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (late_events != adapt_seen) {
         adapt_seen = late_events; adapt_calm = now;
-        if (buf_mode == 2 && !depth_fixed && buf_level < 2) { set_level(buf_level + 1); printf("late frame: buffering deepened to %d frames\n", 4 + buf_level); fflush(stdout); }
+        if (buf_mode == 2 && !depth_fixed && buf_level < 4) { set_level(buf_level + 1); printf("late frame: buffering deepened to %u frames\n", frames_for_level(buf_level)); fflush(stdout); }
     } else if (buf_mode == 2 && !depth_fixed && buf_level > 0 && now - adapt_calm > 90000000000ull) {
-        adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %d frames\n", 4 + buf_level); fflush(stdout);
+        adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %u frames\n", frames_for_level(buf_level)); fflush(stdout);
     }
     for (int i = 0; i < active_slots; i++)                          // wake any spare slot that is now needed
         if (slots[i].parked && running && !paused) { slots[i].parked = 0; submit_pair(&slots[i]); }
