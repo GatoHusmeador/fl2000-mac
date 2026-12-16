@@ -15,17 +15,36 @@ This repo is a macOS driver and menu-bar app for the FL2000 USB 3.0 to HDMI adap
 - Needs Xcode command line tools and libusb (`/opt/homebrew/bin/brew install libusb`). Use `/opt/homebrew/bin/brew`, not the Intel one under `/usr/local`.
 - Build with `make`. Warnings are not allowed in new code.
 - Installing into `/Applications` resets the Screen Recording permission. Ask first.
+- To try a change on hardware, quit the app and run `./usbdisplay <seconds> 1080p` from a terminal. It uses the terminal's permission and leaves the installed app alone.
+- Quit a running app normally. SIGTERM, SIGINT and SIGHUP shut it down cleanly; do not use SIGKILL while it is streaming.
 
 ## Branches, PRs and releases
 
 - `main` is the only long-lived branch. Branch from it, one change per branch.
 - Open a PR into `main` with `Fixes #N` when there is an issue. GitHub runs `make check` on it.
 - The maintainer tries it on real hardware (TESTING.md), then it is squash merged.
-- Releases are a tag on `main` with short notes.
+- After a merge, check the commits you meant to ship are on `main`: a push made after the merge is not included.
 - `main` has **no test switches**. Every `getenv("FL_...")` in `engine.m` is a test hook and belongs on a test branch. `make check` fails if one appears.
 - Do not merge experiment code, replay code or register experiments.
 - Commit only what is tested, and say in the commit message what was tested and on which link (USB 2.0 or USB 3.0).
 - No history rewrites and no force pushes.
+
+## Releases
+
+Only when the maintainer asks.
+
+1. Set the version in `app/Info.plist` (PR into `main`).
+2. On a clean `main`: `make check`, then `make FL2000Display.app`.
+3. Zip it as `FL2000 Display.app` (with the space). The in-app updater looks for that name; the Makefile builds `FL2000Display.app`.
+4. Unzip the result, verify the signature, and publish it as a GitHub pre-release tagged `v<version>` with short notes.
+
+## Measuring
+
+- The log is `~/Library/Logs/FL2000Display.log`. It is cleared at app start when it grows past 1 MB, so copy it before restarting.
+- Count lines containing `late frame:`. The command-line tool has no timestamps, so do not search with a leading space.
+- Late frames are not recorded for the first 20 seconds. A "clean" result from a shorter run means nothing.
+- Uncompressed 1080p60 needs about 373 MB/s. Some USB-C converters and docks link at 5 Gbps but deliver much less, with no USB errors. Check the path before blaming the code.
+- Run one case and read its output before starting a long batch.
 
 ## Source comments
 
