@@ -30,6 +30,7 @@ Record the result of each in the release notes or the issue.
 | H9 | USB 3.0, 1080p60 raw, 5 minutes of normal use | A few late frames a minute at most; the queue starts at 2 and settles |
 | H10 | Turn Night Shift on and move its slider | The adapter's screen follows and matches the other displays by eye |
 | H11 | USB 3.0 through a slow path, 1080p; repeat for each "When the connection is weak" choice, with a still desktop too | `link check:` below 57, then `weak link: sending ...`; macOS still shows 1080p; sound plays |
+| H12 | Quit while the display is still starting (menu, and SIGTERM), at a few different moments | The app exits once start-up finishes; it never freezes; the log shows `quitting` then `stopped` |
 
 Watch the TV while H2 runs: a stall should look like a short flicker, not a long black screen.
 
