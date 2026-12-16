@@ -1,5 +1,5 @@
 // usbdisplay: command-line front end for the FL2000 engine.
-// Usage: usbdisplay [seconds] [mode] [c24]      (defaults: 3600, 1080p; c24 = compressed 24-bit)
+// Usage: usbdisplay [seconds] [mode] [c24] [speed|color] [40] [50]      (defaults: 3600, 1080p; c24 = compressed 24-bit)
 // Default is the compressed format.
 // Same defaults as the menu-bar app: compressed format, adaptive buffering, GPU conversion, IOUSBHost for raw frames.
 #import <Foundation/Foundation.h>
@@ -24,7 +24,16 @@ int main(int argc, char **argv) {
             fl_set_depth(0);          // adaptive
             fl_set_libusb_rt(1);
             fl_set_audio(0);
-            enum fl_format fmt = argc > 3 && !strcmp(argv[3], "c24") ? FL_COMPRESSED24 : FL_AUTO;   // default as the app; "c24" = compressed 24-bit
+            enum fl_format fmt = FL_AUTO;                     // default as the app; "c24" = compressed 24-bit
+            int give = FL_GIVE_UP_SHARPNESS, r40 = 0, r50 = 0;   // what to give up on a weak link, as in the app's menu
+            for (int i = 3; i < argc; i++) {
+                if (!strcmp(argv[i], "c24")) fmt = FL_COMPRESSED24;
+                else if (!strcmp(argv[i], "speed")) give = FL_GIVE_UP_SPEED;
+                else if (!strcmp(argv[i], "color")) give = FL_GIVE_UP_COLOR;
+                else if (!strcmp(argv[i], "40")) r40 = 1;
+                else if (!strcmp(argv[i], "50")) r50 = 1;
+            }
+            fl_set_weak(give, r40, r50);
             if (fl_start(mode, fmt, err, sizeof err)) {
                 fprintf(stderr, "failed: %s\n", err);
                 exit(2);

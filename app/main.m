@@ -18,7 +18,9 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property AppState state;
 @property(copy) NSString *message;
 @property int ticks, holdoff;                      // holdoff counts 250 ms ticks
-@property BOOL sleeping, askedForAccess, weakLink;
+@property BOOL sleeping, askedForAccess;
+@property(copy) NSString *weakLink;
+@property(strong) NSMenu *weakMenu;
 @end
 
 static NSArray *kModes, *kColourTitles;
@@ -96,6 +98,22 @@ static NSArray *kModes, *kColourTitles;
     self.audioItem = [[NSMenuItem alloc] initWithTitle:@"HDMI audio (choose \"HZD100\" in Sound settings)" action:@selector(toggleAudio:) keyEquivalent:@""];
     self.audioItem.target = self;
     [m addItem:self.audioItem];
+    NSMenuItem *weak = [[NSMenuItem alloc] initWithTitle:@"When the connection is weak" action:nil keyEquivalent:@""];
+    self.weakMenu = [[NSMenu alloc] init];
+    NSArray *give = @[@"Smooth picture (720p, full color)", @"Sharp picture (1080p, full color, lower refresh rate)",
+                      @"Sharp and smooth (1080p60, 16-bit color)"];         // in the order of enum fl_weak
+    for (NSUInteger i = 0; i < give.count; i++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:give[i] action:@selector(pickWeak:) keyEquivalent:@""];
+        it.target = self; it.tag = (NSInteger)i; [self.weakMenu addItem:it];
+    }
+    [self.weakMenu addItem:NSMenuItem.separatorItem];       // shown for "Sharp picture" only
+    [self.weakMenu addItem:[[NSMenuItem alloc] initWithTitle:@"Sharp picture refresh rate" action:nil keyEquivalent:@""]];
+    for (NSNumber *hz in @[@30, @40, @50]) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:hz.intValue == 30 ? @"%@ Hz (works on most screens)" : @"Up to %@ Hz (if your screen shows it)", hz]
+                                                    action:@selector(pickRate:) keyEquivalent:@""];
+        it.target = self; it.tag = hz.integerValue; [self.weakMenu addItem:it];
+    }
+    weak.submenu = self.weakMenu; [m addItem:weak];
 
     [m addItem:NSMenuItem.separatorItem];
     self.loginItem = [[NSMenuItem alloc] initWithTitle:@"Open at login" action:@selector(toggleLogin:) keyEquivalent:@""];
@@ -117,7 +135,7 @@ static NSArray *kModes, *kColourTitles;
         AppState st = self.state; NSString *msg = self.message;
         NSString *line, *sym = @"running";
         switch (st) {
-            case StRunning:  line = self.weakLink ? @"Weak connection: sending 720p to the screen" : [NSString stringWithFormat:@"Streaming %s", fl_current_mode()]; break;
+            case StRunning:  line = self.weakLink ? [@"Weak connection: sending " stringByAppendingString:self.weakLink] : [NSString stringWithFormat:@"Streaming %s", fl_current_mode()]; break;
             case StStarting: line = @"Starting…"; break;
             case StWaiting:  line = @"Waiting for the adapter (plug it in)"; sym = @"waiting"; break;
             case StDisabled: line = @"Off"; sym = @"off"; break;
@@ -132,6 +150,15 @@ static NSArray *kModes, *kColourTitles;
         self.item.button.image = img;
         self.enableItem.state = [self enabled] ? NSControlStateValueOn : NSControlStateValueOff;
         self.audioItem.state = [self audioOn] ? NSControlStateValueOn : NSControlStateValueOff;
+        NSInteger give = [self.d integerForKey:@"weakGiveUp"];
+        NSInteger hz = MAX((NSInteger)30, [self.d integerForKey:@"weakHz"]);
+        BOOL below = NO;                                    // the refresh rate part, under the separator
+        for (NSMenuItem *it in self.weakMenu.itemArray) {
+            below = below || it.isSeparatorItem;
+            it.hidden = below && give != FL_GIVE_UP_SPEED;
+            if (it.action == @selector(pickWeak:)) it.state = it.tag == give ? NSControlStateValueOn : NSControlStateValueOff;
+            if (it.action == @selector(pickRate:)) it.state = it.tag == hz ? NSControlStateValueOn : NSControlStateValueOff;
+        }
         self.loginItem.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     });
 }
@@ -268,6 +295,14 @@ static void failAlert(NSString *what, NSString *why) {
     [self.d setInteger:it.tag forKey:@"format"];
     dispatch_async(self.q, ^{ [self applySettings]; });
 }
+- (void)pickWeak:(NSMenuItem *)it {
+    [self.d setInteger:it.tag forKey:@"weakGiveUp"];
+    dispatch_async(self.q, ^{ [self applySettings]; });
+}
+- (void)pickRate:(NSMenuItem *)it {
+    [self.d setInteger:it.tag forKey:@"weakHz"];
+    dispatch_async(self.q, ^{ [self applySettings]; });
+}
 - (void)toggleDeep:(id)s {
     [self.d setBool:![self.d boolForKey:@"deepbuf"] forKey:@"deepbuf"];
     dispatch_async(self.q, ^{ [self applySettings]; });
@@ -326,7 +361,8 @@ static void failAlert(NSString *what, NSString *why) {
     self.ticks++;
     if (self.state == StRunning) {
         int r = fl_tick();
-        if (self.weakLink != (fl_weak_link() != 0)) { self.weakLink = fl_weak_link() != 0; [self refreshUI]; }
+        NSString *w = fl_weak_link() ? [NSString stringWithUTF8String:fl_weak_link()] : nil;
+        if (w != self.weakLink && ![w isEqualToString:self.weakLink]) { self.weakLink = w; [self refreshUI]; }
         // No fl_present() poll here: enumerating USB while streaming disturbs the adapter. Unplugging is
         // detected from the transfer errors (fl_tick returns -1).
         if (r) {
@@ -356,6 +392,7 @@ static void failAlert(NSString *what, NSString *why) {
         [self refreshUI];
         return;
     }
+    self.weakLink = nil;
     self.state = StStarting; [self refreshUI];
     char err[256] = "";
     NSInteger c = [self colour];
@@ -366,6 +403,7 @@ static void failAlert(NSString *what, NSString *why) {
     fl_set_libusb_rt([self.d objectForKey:@"libusbrt"] ? [self.d boolForKey:@"libusbrt"] : YES);   // libusb's own thread runs real-time unless `libusbrt` is false
     fl_set_audio([self audioOn]);                    // hidden, experimental: HDMI mode + audio setup
     fl_set_depth((int)[self.d integerForKey:@"depth"]);           // hidden: fixed frames in flight (2-6), 0 = adaptive
+    fl_set_weak((int)[self.d integerForKey:@"weakGiveUp"], [self.d integerForKey:@"weakHz"] >= 40, [self.d integerForKey:@"weakHz"] >= 50);
     int rc = fl_start([[self mode] UTF8String], (enum fl_format)c, err, sizeof err);
     if (rc) {
         printf("start failed: %s\n", err);
