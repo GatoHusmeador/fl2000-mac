@@ -480,11 +480,12 @@ static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mu
 // a lower refresh rate) or color (16-bit). macOS keeps its 1080p desktop throughout. It only steps down; the next
 // fl_start() checks the link again.
 #define WEAK_START_FPS 57.0                                 // start-up check: fewer frames a second than this
-// While streaming. The first step down from full is taken at the first sign of trouble: two gaps the queued frames
-// cannot cover, or one second below 95% of the refresh rate. Later steps wait for two bad seconds, so that a stray
+// While streaming. The first step down from full is taken at the first sign of trouble: three late frames within two
+// seconds, or one second below 95% of the refresh rate. Later steps wait for two bad seconds, so that a stray
 // hiccup does not walk the picture all the way down.
 #define WEAK_FIRST_FRACTION 0.95
-#define WEAK_FIRST_GAPS 2
+#define WEAK_FIRST_GAPS 3
+#define WEAK_GAP_NS 2000000000ull
 #define WEAK_RUN_FRACTION 0.917                             // later steps: below this, two seconds running
 #define WEAK_WARMUP_NS 3000000000ull                        // not judged this long after the capture starts or a switch
 #define WEAK_HEADROOM 1.05                                  // a fallback is chosen only if the measured rate exceeds its need by this
@@ -513,8 +514,8 @@ static int cur_set = SET_FULL;
 static dispatch_queue_t capq;                               // the capture queue; also used to change buffers safely
 static CVPixelBufferRef last_pb;                            // the latest captured picture, used only on the capture queue
 static uint64_t chk_at; static unsigned long chk_frames; static int chk_slow, chk_stalls;
-static volatile uint64_t weak_from; static volatile unsigned long weak_gaps;   // gaps counted since weak_from
-static unsigned long chk_gaps;
+static volatile uint64_t weak_from;                         // late frames count from here on
+static volatile uint64_t weak_gap_at[WEAK_FIRST_GAPS]; static volatile unsigned long weak_gaps;   // the latest late frames
 static void load_set(int n);                                 // defined further down
 static void set_level(int n);
 void fl_set_weak(int give_up, int allow_40, int allow_50) { weak_give_up = give_up; weak_40 = allow_40; weak_50 = allow_50; }
@@ -637,7 +638,7 @@ static void frame_done(struct slot *sl, int result) {
             late_n++;
             if ((now - prev) / 1e6 > (active_slots - 1) * 1000.0 / out_hz) late_events++;      // only a gap the queued frames cannot cover is a real stall
         }
-        if (prev && now > weak_from && now - prev > 1500000000ull / out_hz && (now - prev) / 1e6 > (active_slots - 1) * 1000.0 / out_hz) weak_gaps++;
+        if (prev && now > weak_from && now - prev > 1500000000ull / out_hz) { weak_gap_at[weak_gaps % WEAK_FIRST_GAPS] = now; weak_gaps++; }
         prev = now;
     }
     else if (io_on) { if (result == XF_GONE) dev_gone = 1; if (result != XF_CANCELLED) stream_errors++; }
@@ -1295,7 +1296,9 @@ static void check_link(void) {
     int first = cur_out == OUT_FULL;
     if (chk_at && stall_events != chk_stalls) chk_at = 0;          // a stall restart is not a slow link: start over
     if (chk_at) {
-        int gaps = first && weak_gaps - chk_gaps >= WEAK_FIRST_GAPS;
+        // weak_gaps % WEAK_FIRST_GAPS is the oldest of the latest few
+        uint64_t oldest = weak_gap_at[weak_gaps % WEAK_FIRST_GAPS];
+        int gaps = first && weak_gaps >= WEAK_FIRST_GAPS && oldest > weak_from && now - oldest < WEAK_GAP_NS;
         if (!gaps && now - chk_at < 1000000000ull) return;
         double fps = (frames_done - chk_frames) * 1e9 / (now - chk_at);
         chk_slow = fps < out_hz * (first ? WEAK_FIRST_FRACTION : WEAK_RUN_FRACTION) ? chk_slow + 1 : 0;
@@ -1307,7 +1310,7 @@ static void check_link(void) {
             chk_slow = 0;
         }
     }
-    chk_at = now; chk_frames = frames_done; chk_stalls = stall_events; chk_gaps = weak_gaps;
+    chk_at = now; chk_frames = frames_done; chk_stalls = stall_events;
 }
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
@@ -1327,7 +1330,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     fastwd_ms = FASTWD_MIN_MS;                        // raised below for slow refresh rates
     t_last_done = 0; fw_restart_at = 0;
     fw_armed_at = ~0ul;                               // armed once set-up is finished
-    nslots = SLOTS; buf_level = buf_mode == 2 ? 0 : buf_mode ? 4 : 2; active_slots = depth_fixed ? depth_fixed : (int)frames_for_level(buf_level); late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0; weak_from = ~0ull;
+    nslots = SLOTS; buf_level = buf_mode == 2 ? 0 : buf_mode ? 4 : 2; active_slots = depth_fixed ? depth_fixed : (int)frames_for_level(buf_level); late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0; weak_from = ~0ull; weak_gaps = 0;
     size_high = usb2 ? 560000u : 2000000u; size_low = usb2 ? 448000u : 900000u;   // a USB 2 link carries about 576 KB per frame at 60 Hz
     row_cap = usb2 ? 520000u : 0;
     if (depth_fixed) printf("fixed queue depth: %d frames in flight\n", depth_fixed);
