@@ -16,10 +16,14 @@ This repo is a macOS driver and menu-bar app for the FL2000 USB 3.0 to HDMI adap
 - Build with `make`. Warnings are not allowed in new code.
 - Installing into `/Applications` resets the Screen Recording permission. Ask first.
 
-## Release-branch rules
+## Branches, PRs and releases
 
-- The release branch has **no test switches**. Every `getenv("FL_...")` in `engine.m` is a test hook and belongs on the test branch (`usb2-test-lab`), not in a release. `make check` fails if one appears.
-- Do not commit experiment code, replay code or register experiments to the release branch.
+- `main` is the only long-lived branch. Branch from it, one change per branch.
+- Open a PR into `main` with `Fixes #N` when there is an issue. GitHub runs `make check` on it.
+- The maintainer tries it on real hardware (TESTING.md), then it is squash merged.
+- Releases are a tag on `main` with short notes.
+- `main` has **no test switches**. Every `getenv("FL_...")` in `engine.m` is a test hook and belongs on a test branch. `make check` fails if one appears.
+- Do not merge experiment code, replay code or register experiments.
 - Commit only what is tested, and say in the commit message what was tested and on which link (USB 2.0 or USB 3.0).
 - No history rewrites and no force pushes.
 
