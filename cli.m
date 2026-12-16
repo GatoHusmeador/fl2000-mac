@@ -1,5 +1,5 @@
 // usbdisplay: command-line front end for the FL2000 engine.
-// Usage: usbdisplay [seconds] [mode] [c24] [smooth|color] [40] [50]      (defaults: 3600, 1080p; c24 = compressed 24-bit)
+// Usage: usbdisplay [seconds] [mode] [c24] [smooth|color|comp] [40] [50]      (defaults: 3600, 1080p; c24 = compressed 24-bit)
 // Default is the compressed format.
 // Same defaults as the menu-bar app: compressed format, adaptive buffering, GPU conversion, IOUSBHost for raw frames.
 #import <Foundation/Foundation.h>
@@ -30,6 +30,7 @@ int main(int argc, char **argv) {
                 if (!strcmp(argv[i], "c24")) fmt = FL_COMPRESSED24;
                 else if (!strcmp(argv[i], "smooth")) give = FL_GIVE_UP_SHARPNESS;
                 else if (!strcmp(argv[i], "color")) give = FL_GIVE_UP_COLOR;
+                else if (!strcmp(argv[i], "comp")) give = FL_USE_COMPRESSION;
                 else if (!strcmp(argv[i], "40")) r40 = 1;
                 else if (!strcmp(argv[i], "50")) r50 = 1;
             }

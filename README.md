@@ -31,7 +31,9 @@ No kext or DriverKit extension, no reduced security needed.
 - **Weak USB 3 links:** if 1080p60 cannot be carried, the app steps down and macOS keeps its 1080p desktop. You choose
   how (menu, "When the connection is weak"): **Sharp picture** (1080p, full color, at 30 Hz, or up to 40/50 Hz if your
   screen shows them; the default), **Smooth picture** (720p, full color) or **Sharp and smooth** (1080p60 in 16-bit
-  color). It is checked at start-up and while running, and only steps down; replugging checks again. The screen blinks
+  color). A fourth, experimental
+  choice, **Compressed**, keeps 1080p and full color and lowers the refresh rate only if it must; it can freeze for a
+  moment now and then. USB 3 only. It is checked at start-up and while running, and only steps down; replugging checks again. The screen blinks
   when it switches while running.
 
 ## Not finished

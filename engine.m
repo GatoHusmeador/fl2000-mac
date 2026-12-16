@@ -482,15 +482,19 @@ static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mu
 #define WEAK_START_FPS 57.0                                 // start-up check: fewer frames a second than this
 #define WEAK_RUN_FRACTION 0.917                             // while streaming: less than this share of the refresh rate, two seconds running
 #define WEAK_HEADROOM 1.05                                  // a fallback is chosen only if the measured rate exceeds its need by this
-enum { OUT_FULL, OUT_720, OUT_30, OUT_40, OUT_50, OUT_16, NOUT };
+enum { OUT_FULL, OUT_720, OUT_30, OUT_40, OUT_50, OUT_16, OUT_C60, OUT_C50, OUT_C40, OUT_C30, NOUT };
 enum { SET_FULL, SET_720, SET_16, NSET };                   // one set of frame buffers per frame size
-static const struct out { const char *mode; int set; unsigned bytes_per_pixel, hz; const char *label; } outs[NOUT] = {
+static const struct out { const char *mode; int set; unsigned bytes_per_pixel, hz; const char *label; int packed; } outs[NOUT] = {   // packed: compressed 24-bit
     { "1080p",   SET_FULL, 3, 60, "1080p" },
     { "720p",    SET_720,  3, 60, "720p" },
     { "1080p30", SET_FULL, 3, 30, "1080p at 30 Hz" },
     { "1080p40", SET_FULL, 3, 40, "1080p at 40 Hz" },
     { "1080p50", SET_FULL, 3, 50, "1080p at 50 Hz" },
     { "1080p",   SET_16,   2, 60, "1080p in 16-bit color" },
+    { "1080p",   SET_FULL, 3, 60, "1080p compressed", 1 },
+    { "1080p50", SET_FULL, 3, 50, "1080p compressed at 50 Hz", 1 },
+    { "1080p40", SET_FULL, 3, 40, "1080p compressed at 40 Hz", 1 },
+    { "1080p30", SET_FULL, 3, 30, "1080p compressed at 30 Hz", 1 },
 };
 static struct mode out_mode[NOUT]; static struct pll out_pll[NOUT]; static int out_ok[NOUT];
 static volatile int cur_out = OUT_FULL;
@@ -501,10 +505,12 @@ static int fb_possible;
 static uint8_t *set_bufs[NSET][NBUF]; static NSMutableData *set_io[NSET][NBUF];   // the sets not in use
 static int cur_set = SET_FULL;
 static dispatch_queue_t capq;                               // the capture queue; also used to change buffers safely
+static CVPixelBufferRef last_pb;                            // the latest captured picture, used only on the capture queue
 static uint64_t chk_at; static unsigned long chk_frames; static int chk_slow, chk_stalls;
 static void load_set(int n);                                 // defined further down
 static void set_level(int n);
 void fl_set_weak(int give_up, int allow_40, int allow_50) { weak_give_up = give_up; weak_40 = allow_40; weak_50 = allow_50; }
+int fl_usb2(void) { return usb2; }
 const char *fl_weak_link(void) { return cur_out == OUT_FULL ? NULL : outs[cur_out].label; }
 
 // The chip reports events on a 1-byte interrupt endpoint (0x83 on interface 2). Read it and log it so each late frame can be matched with what the chip itself says. Optional: no
@@ -1019,6 +1025,7 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
     }
 }
 
+static void emit_frame(CVPixelBufferRef pb);
 @interface Cap : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 @implementation Cap
@@ -1033,6 +1040,16 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
     if (!pb) return;
     captured++;
     if (CVPixelBufferGetWidth(pb) != W || CVPixelBufferGetHeight(pb) != H) return;
+    if (fb_possible) { CVPixelBufferRetain(pb); CVPixelBufferRelease(last_pb); last_pb = pb; }
+    emit_frame(pb);
+}
+- (void)stream:(SCStream *)st didStopWithError:(NSError *)e {
+    printf("capture stopped: %s\n", e.localizedDescription.UTF8String); fflush(stdout);
+    cap_dead = 1;
+}
+@end
+// Convert or compress a captured picture into a free buffer and make it the next one sent. Capture queue only.
+static void emit_frame(CVPixelBufferRef pb) {
     int idx = -1;
     pthread_mutex_lock(&mu);
     for (int i = 0; i < NBUF; i++) if (i != latest && users[i] == 0) { idx = i; break; }
@@ -1060,11 +1077,6 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
     buf_t[idx] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); buf_sent[idx] = 0;
     pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
 }
-- (void)stream:(SCStream *)st didStopWithError:(NSError *)e {
-    printf("capture stopped: %s\n", e.localizedDescription.UTF8String); fflush(stdout);
-    cap_dead = 1;
-}
-@end
 
 // ---------------- test mode: replay made-up desktop pictures, no virtual display or capture ----------------
 #define REPLAY_N 90
@@ -1123,6 +1135,7 @@ void fl_stop(void) {
     if (off_thread_cbs && !io_on) printf("completions handled outside our events thread: %lu\n", off_thread_cbs);
     chip_events_stop();
     load_set(SET_FULL);
+    CVPixelBufferRelease(last_pb); last_pb = NULL;
     for (int k = SET_720; k < NSET; k++)
         for (int i = 0; i < NBUF; i++) { set_gbuf[k][i] = nil; if (!set_io[k][i]) free(set_bufs[k][i]); set_io[k][i] = nil; set_bufs[k][i] = NULL; }
     cur_out = OUT_FULL; fb_possible = 0;
@@ -1199,6 +1212,14 @@ static void load_set(int n) {
 static double out_need(int o) { return (double)out_mode[o].hd * out_mode[o].vd * outs[o].bytes_per_pixel * outs[o].hz; }
 // Which output to step down to, given the bytes a second the link has just shown. -1: nothing smaller to go to.
 static int pick_output(double rate) {
+    if (weak_give_up == FL_USE_COMPRESSION) {
+        // Compressed frames vary in size, so the rate says little: take the next step each time, and 720p raw last.
+        static const int ladder[] = { OUT_C60, OUT_C50, OUT_C40, OUT_C30, OUT_720 };
+        int at = -1;
+        for (int i = 0; i < 5; i++) if (ladder[i] == cur_out) at = i;
+        for (int i = at + 1; i < 5; i++) if (out_ok[ladder[i]]) return ladder[i];
+        return -1;
+    }
     int want[4], n = 0;
     if (weak_give_up == FL_GIVE_UP_SPEED) { if (weak_50) want[n++] = OUT_50; if (weak_40) want[n++] = OUT_40; want[n++] = OUT_30; }
     else if (weak_give_up == FL_GIVE_UP_COLOR) want[n++] = OUT_16;
@@ -1212,32 +1233,46 @@ static int pick_output(double rate) {
     }
     return smallest;
 }
-// Nothing may be in flight or being converted: change the frame buffers to what output o needs, black.
+// The chip's wire format only: the monitor keeps its signal, so nothing blinks.
+static void prog_format(void) {
+    fl_upd(R_PXCLK, (1u << 6) | (1u << 24), (bpp == 2 ? 1u << 6 : 0) | (compressed ? 1u << 24 : 0));
+    fl_upd(R_PXCLK, 1u << 12, 1u << 12);                    // clear the line-buffer flags
+}
+static void emit_frame(CVPixelBufferRef pb);
+// Nothing may be in flight or being converted: change the frame buffers to what output o needs.
 static void use_output(int o) {
     load_set(outs[o].set);
     cur_out = o; out_hz = outs[o].hz; W = out_mode[o].hd; H = out_mode[o].vd;
     bpp = outs[o].bytes_per_pixel; dither = 1; frame_bytes = ((W * H * bpp) + 7) & ~7u; latest = 0;
     for (int i = 0; i < NBUF; i++) { memset(bufs[i], 0, frame_bytes); buflen[i] = frame_bytes; }
-    last_size = frame_bytes;
+    if (outs[o].packed) {                                   // compressed frames go out at their own length
+        compressed = comp24 = 1;
+        for (int i = 0; i < NBUF; i++) buflen[i] = finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H));
+    } else compressed = comp24 = 0;
+    last_size = buflen[0];
+    if (last_pb && CVPixelBufferGetWidth(last_pb) == W && CVPixelBufferGetHeight(last_pb) == H) emit_frame(last_pb);   // or a still screen stays black
     fastwd_ms = 3000 / out_hz > FASTWD_MIN_MS ? 3000 / out_hz : FASTWD_MIN_MS;
 }
 // While streaming. A change of size or refresh rate makes the monitor re-sync, so the screen goes blank for a moment.
 static void fall_back(int o) {
     pthread_mutex_lock(&wd_mu);
+    int resync = strcmp(outs[o].mode, outs[cur_out].mode) != 0;      // a different size or refresh rate
     __block int ok = 0;
     dispatch_sync(capq, ^{ ok = pause_stream(); if (ok) use_output(o); });
     if (ok) {
-        prog_timing(out_mode[o], out_pll[o]);
-        fl_upd(R_PXCLK, 1u << 12, 1u << 12);                // clear the line-buffer flags
+        if (resync) { prog_timing(out_mode[o], out_pll[o]); fl_upd(R_PXCLK, 1u << 12, 1u << 12); }
+        else prog_format();
         if (buf_level < 1 && !depth_fixed) set_level(1);    // a weak link keeps at least three frames queued
     }
     resume_stream();
     if (ok) {
+        if (resync) {
         usleep(300000);
         prog_bridge(out_mode[o]);
         if (audio_on) audio_setup(out_mode[o].name);
         scfg.width = W; scfg.height = H;
         [stream updateConfiguration:scfg completionHandler:^(NSError *e) { if (e) printf("could not resize the capture: %s\n", e.localizedDescription.UTF8String); }];
+        }
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         settle_until = now + 3000000000ull; t_last_done = now; fw_armed_at = frames_done + 30;
         printf("weak link: now sending %s\n", outs[o].label);
@@ -1292,7 +1327,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     h = libusb_open_device_with_vid_pid(ctx, 0x1d5c, 0x2000);
     if (!h) FAIL("adapter not found (plugged in?)");
     st_h = 1;
-    io_on = io_wanted && !compressed && nch == 1 && iousb_open();
+    io_on = io_wanted && !compressed && weak_give_up != FL_USE_COMPRESSION && nch == 1 && iousb_open();   // its buffers are one fixed length
     if (!io_on) {
         if (libusb_claim_interface(h, 0) || libusb_set_interface_alt_setting(h, 0, 1)) FAIL("cannot claim the adapter (another copy running?)");
         st_claimed = 1;
@@ -1508,7 +1543,7 @@ retry_virtual_display:;
     SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = W; cfg.height = H; cfg.scalesToFit = YES; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
-    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = capture_depth_for_level(buf_level); cfg.showsCursor = YES; scfg = cfg;
+    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = capture_depth_for_level(buf_level) + fb_possible; cfg.showsCursor = YES; scfg = cfg;
     cap = [[Cap alloc] init];
     stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
     NSError *e2 = nil;
@@ -1602,7 +1637,7 @@ static void update_tint(void) {
 // Adaptive buffering: a late frame is a visible flash, so deepen the queue at once and relax after 90 quiet seconds.
 static void set_level(int n) {
     buf_level = n; active_slots = (int)frames_for_level(n);
-    scfg.queueDepth = capture_depth_for_level(n);
+    scfg.queueDepth = capture_depth_for_level(n) + fb_possible;
     [stream updateConfiguration:scfg completionHandler:^(NSError *e) { if (e) printf("could not change the capture queue: %s\n", e.localizedDescription.UTF8String); }];
 }
 static void report_late(void) {              // runs on the engine thread: printing from the USB thread could delay it

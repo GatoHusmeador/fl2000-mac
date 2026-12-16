@@ -21,6 +21,8 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property BOOL sleeping, askedForAccess;
 @property(copy) NSString *weakLink;
 @property(strong) NSMenu *weakMenu;
+@property(strong) NSMenuItem *weakItem;
+@property BOOL usb2;
 @end
 
 static NSArray *kModes, *kColourTitles;
@@ -101,19 +103,21 @@ static NSArray *kModes, *kColourTitles;
     NSMenuItem *weak = [[NSMenuItem alloc] initWithTitle:@"When the connection is weak" action:nil keyEquivalent:@""];
     self.weakMenu = [[NSMenu alloc] init];
     NSArray *give = @[@"Sharp picture (1080p, full color, lower refresh rate)", @"Smooth picture (720p, full color)",
-                      @"Sharp and smooth (1080p60, 16-bit color)"];         // in the order of enum fl_weak
+                      @"Sharp and smooth (1080p60, 16-bit color)",
+                      @"Compressed (experimental): 1080p, full color"];         // in the order of enum fl_weak
     for (NSUInteger i = 0; i < give.count; i++) {
         NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:give[i] action:@selector(pickWeak:) keyEquivalent:@""];
         it.target = self; it.tag = (NSInteger)i; [self.weakMenu addItem:it];
     }
     [self.weakMenu addItem:NSMenuItem.separatorItem];       // shown for "Sharp picture" only
-    [self.weakMenu addItem:[[NSMenuItem alloc] initWithTitle:@"Sharp picture refresh rate" action:nil keyEquivalent:@""]];
+    [self.weakMenu addItem:[[NSMenuItem alloc] initWithTitle:@"Lower refresh rate to use" action:nil keyEquivalent:@""]];
     for (NSNumber *hz in @[@30, @40, @50]) {
         NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:hz.intValue == 30 ? @"%@ Hz (works on most screens)" : @"Up to %@ Hz (if your screen shows it)", hz]
                                                     action:@selector(pickRate:) keyEquivalent:@""];
         it.target = self; it.tag = hz.integerValue; [self.weakMenu addItem:it];
     }
     weak.submenu = self.weakMenu; [m addItem:weak];
+    self.weakItem = weak;
 
     [m addItem:NSMenuItem.separatorItem];
     self.loginItem = [[NSMenuItem alloc] initWithTitle:@"Open at login" action:@selector(toggleLogin:) keyEquivalent:@""];
@@ -148,6 +152,7 @@ static NSArray *kModes, *kColourTitles;
         if (img) { img.template = YES; img.size = NSMakeSize(18, 18); img.accessibilityDescription = @"FL2000 Display"; }
         else img = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:@"FL2000 Display"];
         self.item.button.image = img;
+        self.weakItem.hidden = self.usb2;                   // USB 2 has only the one compressed mode
         self.enableItem.state = [self enabled] ? NSControlStateValueOn : NSControlStateValueOff;
         self.audioItem.state = [self audioOn] ? NSControlStateValueOn : NSControlStateValueOff;
         NSInteger give = [self.d integerForKey:@"weakGiveUp"];
@@ -155,7 +160,7 @@ static NSArray *kModes, *kColourTitles;
         BOOL below = NO;                                    // the refresh rate part, under the separator
         for (NSMenuItem *it in self.weakMenu.itemArray) {
             below = below || it.isSeparatorItem;
-            it.hidden = below && give != FL_GIVE_UP_SPEED;
+            it.hidden = below && give != FL_GIVE_UP_SPEED && give != FL_USE_COMPRESSION;
             if (it.action == @selector(pickWeak:)) it.state = it.tag == give ? NSControlStateValueOn : NSControlStateValueOff;
             if (it.action == @selector(pickRate:)) it.state = it.tag == hz ? NSControlStateValueOn : NSControlStateValueOff;
         }
@@ -411,6 +416,7 @@ static void failAlert(NSString *what, NSString *why) {
         self.holdoff = 120;                                 // retry in 30 s (a retry blanks the monitor)
     } else {
         self.state = StRunning; self.message = @"";
+        self.usb2 = fl_usb2() != 0;
     }
     [self refreshUI];
 }
