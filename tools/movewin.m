@@ -1,4 +1,4 @@
-// Test workload: a window with moving colour bars that hops between the displays every few seconds,
+// Test workload: a window with moving color bars that hops between the displays every few seconds,
 // so that every run of the driver sees the same screen activity. Usage: movewin [seconds=600] [hop_seconds=5|0 for still]
 #import <Cocoa/Cocoa.h>
 @interface V : NSView @end

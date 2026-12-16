@@ -8,7 +8,7 @@
 // Is a 1d5c:2000 adapter on the USB bus right now? Does not open or claim it.
 int fl_present(void);
 
-// Wire formats. Compressed uses the chip's run-length decoder (15-bit colour) and needs far
+// Wire formats. Compressed uses the chip's run-length decoder (15-bit color) and needs far
 // less USB bandwidth than the raw formats.
 enum fl_format { FL_COMPRESSED = 0, FL_RGB565_DITHER, FL_RGB565, FL_RGB888, FL_COMPRESSED24,
                 FL_AUTO };   // FL_AUTO: plain 24-bit on a USB 3 link, compressed on USB 2

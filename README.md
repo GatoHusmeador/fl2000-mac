@@ -26,7 +26,7 @@ No kext or DriverKit extension, no reduced security needed.
 
 - 1080p60 uncompressed 24-bit on a USB 3 link; compressed 720p60 on a USB 2.0 link.
 - A short frame queue (two frames, growing only when frames are late) for low delay.
-- HDMI audio, Night Shift and f.lux tints, the monitor's own name and colour from its EDID.
+- HDMI audio, Night Shift and f.lux tints, the monitor's own name and color from its EDID.
 - Unplug and replug, sleep and wake, and resolution changes from System Settings.
 - **Weak USB 3 links:** if 1080p60 cannot be carried, the app steps down and macOS keeps its 1080p desktop. You choose
   how (menu, "When the connection is weak"): **Sharp picture** (1080p, full color, at 30 Hz, or up to 40/50 Hz if your
@@ -73,8 +73,8 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 - **Picture format is automatic:** plain **24-bit** on a USB 3 link (1080p60). On a USB 2.0 link (a USB 2.0 cable or hub) the app uses compressed **720p60** by default; 800x600 and 1080p30 are also offered. 1080p60 needs USB 3. If the link stalls, the app restarts the stream within about 100 ms.
 - **Resolution is chosen in System Settings > Displays** like any monitor (1080p, 720p and 640x480, plus the other
   progressive modes the monitor's EDID lists, up to 1920x1080 and 75 Hz; the app follows within a couple of seconds).
-- The display is named and identified from the monitor's own **EDID** (name, size, colour primaries), so macOS treats it
-  like that monitor and colour management matches an identical monitor on another port.
+- The display is named and identified from the monitor's own **EDID** (name, size, color primaries), so macOS treats it
+  like that monitor and color management matches an identical monitor on another port.
 - **Night Shift and f.lux** tints are applied to the frames (the capture is taken before any tint).
 - The adapter's built-in installer drive is ejected when the app connects.
 - Menu: status, Enable extra display, Open at login, Show log (`~/Library/Logs/FL2000Display.log`, timestamped), Quit.
@@ -128,7 +128,7 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Adapter: FL2000 `1d5c:2000` with IT66121 HDMI bridge, USB 3.0 SuperSpeed (5 Gb/s).
 - Mac: MacBook Pro 13" M1 (MacBookPro17,1), macOS 27.0.1.
 - Dell U2424H (1080p) on HDMI, at 24-bit raw with adaptive buffering: video, window dragging, moving windows between
-  screens, and resolution switching, checked by eye. Night Shift and colour match with an identical monitor also checked.
+  screens, and resolution switching, checked by eye. Night Shift and color match with an identical monitor also checked.
   An occasional brief flicker can still happen.
 - A TV over HDMI: picture, and HDMI audio (HZD100) with a clean 1 kHz tone and music.
 - 0.4.6 with the two-frame queue: about 35 minutes on USB 3 with no stalls. Not yet tested with that queue on USB 2.0.
@@ -160,7 +160,7 @@ but did not remove it: on Windows it is mostly stable, not perfect.
   It is on by default; the menu item "HDMI audio" turns it off (plain DVI signalling, no audio). A monitor without
   speakers simply ignores the audio. Tested with one TV (clean 1 kHz tone and music); other monitors, other sample rates
   and a DVI-only display on an HDMI-to-DVI cable are untested. Only 48 kHz stereo is configured.
-- Night Shift uses the colour macOS applies to the other screens (read through a private interface, with a
+- Night Shift uses the color macOS applies to the other screens (read through a private interface, with a
   temperature-based approximation as the fallback); f.lux uses the gamma table it sets.
 
 **Hardware and software**
