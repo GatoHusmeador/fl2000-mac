@@ -1349,6 +1349,28 @@ static int tk_stalled = 0, tk_attempts = 0;
 // Night Shift is not applied through the gamma tables, so ask CoreBrightness. Returns per-channel gains (1 = no tint).
 typedef struct { int hour, minute; } NSTime;
 typedef struct { char active, enabled, sunSchedulePermitted; int mode; NSTime from, to; unsigned long long disableFlags; char available; } NSStatus;
+// The colour matrix macOS itself applies to the real screens (linear light). Its row sums are what white
+// becomes. 0 if this macOS does not offer it, and the caller then works the tint out from the temperature.
+static int color_ramp_gains(float g[3]) {
+    static id sys; static int tried;
+    if (!tried) {
+        tried = 1;
+        Class c = NSClassFromString(@"BrightnessSystemClient");
+        if (c) sys = [[c alloc] init];
+    }
+    if (![sys respondsToSelector:NSSelectorFromString(@"copyPropertyForKey:")]) return 0;
+    id ramp = CFBridgingRelease(((CFTypeRef (*)(id, SEL, id))objc_msgSend)(sys, NSSelectorFromString(@"copyPropertyForKey:"), @"ColorRamp"));
+    id m = [ramp isKindOfClass:NSDictionary.class] ? [(NSDictionary *)ramp objectForKey:@"ColorRampTarget"] : nil;
+    if (![m isKindOfClass:NSArray.class] || [(NSArray *)m count] != 9) return 0;
+    for (int k = 0; k < 3; k++) {
+        float v = 0;
+        for (int j = 0; j < 3; j++) v += [[(NSArray *)m objectAtIndex:k * 3 + j] floatValue];
+        if (!(v > 0.05f && v < 1.5f)) return 0;
+        v = fminf(1.f, v);
+        g[k] = v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - 0.055f;   // to sRGB, as the pixels are
+    }
+    return 1;
+}
 static void night_shift_gains(float g[3]) {
     static id client; static int tried;
     g[0] = g[1] = g[2] = 1;
@@ -1361,14 +1383,13 @@ static void night_shift_gains(float g[3]) {
     if (!client) return;
     NSStatus st; memset(&st, 0, sizeof st);
     if (!((BOOL (*)(id, SEL, NSStatus *))objc_msgSend)(client, NSSelectorFromString(@"getBlueLightStatus:"), &st) || !st.enabled || !st.active) return;
-    float strength = 1, cct = 2700;
-    ((BOOL (*)(id, SEL, float *))objc_msgSend)(client, NSSelectorFromString(@"getStrength:"), &strength);
+    if (color_ramp_gains(g)) return;
+    float cct = 2700;                                           // already follows the strength slider
     ((BOOL (*)(id, SEL, float *))objc_msgSend)(client, NSSelectorFromString(@"getCCT:"), &cct);
     if (cct < 1000 || cct > 6500) return;
     float t = cct / 100.f;                                      // black-body approximation, relative to a 6500 K white
     float r = 1.0f, gg = fminf(1.f, fmaxf(0.f, (99.4708f * logf(t) - 161.1196f) / 255.f)), bb = t >= 66 ? 1.f : fminf(1.f, fmaxf(0.f, (138.5177f * logf(t - 10) - 305.0448f) / 255.f));
-    strength = fminf(1.f, fmaxf(0.f, strength));
-    g[0] = 1 + strength * (r - 1); g[1] = 1 + strength * (gg - 1); g[2] = 1 + strength * (bb - 1);
+    g[0] = r; g[1] = gg; g[2] = bb;
 }
 
 // The tint comes from f.lux style gamma tables on the virtual display and from Night Shift. A tint that
