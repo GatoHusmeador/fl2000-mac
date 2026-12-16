@@ -6,9 +6,12 @@ Hardware tests need the adapter and a monitor, so they can't run in CI. This fil
 
 Run from the repo root. It must pass before anything else.
 
-1. Builds `engine.o`, `usbdisplay`, the app and the tools with `-Wall`, and fails on any warning in `engine.m` or `cli.m`.
+1. Builds `engine.o` and `usbdisplay`, and compiles `engine.m`, `cli.m` and `app/main.m` with warnings as errors.
 2. Fails if `engine.m` or `cli.m` contains a test switch (`getenv("FL_`). Test switches belong on the test branch only.
-3. Fails if a tracked file contains a machine-name list from `tools/private-words.txt` (create that file locally; it is not committed).
+3. Fails if a tracked file contains a word listed in `tools/private-words.txt` (create that file locally; it is not committed).
+4. Runs `tools/check-content.sh`: file types, binaries, licence notices, decompiler names and new libraries.
+
+GitHub runs the same target on every PR and on `main`.
 
 ## 2. Hardware checks (manual, before a release)
 
@@ -24,6 +27,8 @@ Record the result of each in the release notes or the issue.
 | H6 | Sleep and wake | Picture returns; sleep/wake lines are in the log |
 | H7 | Change the display resolution in System Settings | App follows within a few seconds |
 | H8 | Quit from the menu | No orphan processes; the adapter can start again |
+| H9 | USB 3.0, 1080p60 raw, 5 minutes of normal use | A few late frames a minute at most; the queue starts at 2 and settles |
+| H10 | Turn Night Shift on and move its slider | The adapter's screen follows and matches the other displays by eye |
 
 Watch the TV while H2 runs: a stall should look like a short flicker, not a long black screen.
 
