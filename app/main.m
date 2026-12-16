@@ -22,7 +22,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property(copy) NSString *weakLink;
 @property(strong) NSMenu *weakMenu;
 @property(strong) NSMenuItem *weakItem;
-@property BOOL usb2;
+@property BOOL usb2, quitting;
 @end
 
 static NSArray *kModes, *kColourTitles;
@@ -82,8 +82,24 @@ static NSArray *kModes, *kColourTitles;
     dispatch_resume(self.timer);
 }
 
-- (void)applicationWillTerminate:(NSNotification *)n {
-    dispatch_sync(self.q, ^{ fl_stop(); });
+// The main thread must not block here: a start-up on the engine queue needs it, and waiting for that queue froze the
+// app. So quitting is answered later, once the engine has stopped. Call terminate: from a run loop source, not from a
+// block on the main queue, or the blocks a start-up is waiting for cannot run while the answer is pending.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    if (self.quitting) return NSTerminateCancel;           // already on the way out
+    self.quitting = YES;
+    if (self.timer) dispatch_source_cancel(self.timer);     // no new start-up
+    printf("quitting\n"); fflush(stdout);
+    dispatch_async(self.q, ^{                               // runs after a start-up that is under way
+        fl_stop();
+        printf("stopped\n"); fflush(stdout);
+        dispatch_async(dispatch_get_main_queue(), ^{ [app replyToApplicationShouldTerminate:YES]; });
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        printf("the engine did not stop in time; quitting anyway\n"); fflush(stdout);
+        [app replyToApplicationShouldTerminate:YES];
+    });
+    return NSTerminateLater;
 }
 
 // ---------------- menu ----------------
@@ -266,7 +282,7 @@ static void failAlert(NSString *what, NSString *why) {
         NSTask *sw = [[NSTask alloc] init]; sw.launchPath = @"/bin/sh";
         sw.arguments = @[script, [NSString stringWithFormat:@"%d", getpid()], app, dest, NSBundle.mainBundle.bundleIdentifier];
         [sw launch];
-        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp performSelector:@selector(terminate:) withObject:nil afterDelay:0]; });
     }] resume];
 }
 - (void)quietUpdateCheck {          // once a day at most; only changes the menu item. Hidden default `updatecheck` = false turns it off.
@@ -434,7 +450,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 3; i++) {
             signal(sigs[i], SIG_IGN);
             quitSignals[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, sigs[i], 0, dispatch_get_main_queue());
-            dispatch_source_set_event_handler(quitSignals[i], ^{ [NSApp terminate:nil]; });
+            dispatch_source_set_event_handler(quitSignals[i], ^{ [NSApp performSelector:@selector(terminate:) withObject:nil afterDelay:0]; });
             dispatch_resume(quitSignals[i]);
         }
         [app run];

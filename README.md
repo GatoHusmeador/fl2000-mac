@@ -181,10 +181,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Planned
 
-- Fall back automatically on paths too slow for uncompressed video (#22).
 - Fix the start-up stall on USB 2.0 (#19) and the removable-volume prompt (#21).
 - Standard update notifications (#20).
-- GPU encoding for the compressed formats (#6).
 - Work out what the chip's interrupt reports mean (#10).
 - DDC/CI input switching (#2): blocked, no way found yet through this adapter.
 
