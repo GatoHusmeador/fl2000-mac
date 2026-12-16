@@ -53,4 +53,5 @@ check: engine.o usbdisplay
 	clang -fobjc-arc -O2 -Wall -Werror $(INC) -I. -fsyntax-only app/main.m
 	@if grep -n 'getenv("FL_' engine.m cli.m; then echo "check: test switches found in release code"; exit 1; fi
 	@if [ -f tools/private-words.txt ] && git grep -n -i -f tools/private-words.txt -- . ':!tools/private-words.txt' ; then echo "check: a private word is in a tracked file"; exit 1; fi
+	@tools/check-content.sh
 	@echo "check: OK"
