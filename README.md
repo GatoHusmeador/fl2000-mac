@@ -8,7 +8,7 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Current release: [0.4.6](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
+> **Current release: [0.4.7](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
 > Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
 ## Install
@@ -28,19 +28,28 @@ No kext or DriverKit extension, no reduced security needed.
 - A short frame queue (two frames, growing only when frames are late) for low delay.
 - HDMI audio, Night Shift and f.lux tints, the monitor's own name and color from its EDID.
 - Unplug and replug, sleep and wake, and resolution changes from System Settings.
-- **Weak USB 3 links:** if 1080p60 cannot be carried, the app steps down and macOS keeps its 1080p desktop. You choose
-  how (menu, "When the connection is weak"): **Sharp picture** (1080p, full color, at 30 Hz, or up to 40/50 Hz if your
-  screen shows them; the default), **Smooth picture** (720p, full color) or **Sharp and smooth** (1080p60 in 16-bit
-  color). A fourth, experimental
-  choice, **Compressed**, keeps 1080p and full color and lowers the refresh rate only if it must; it can freeze for a
-  moment now and then. USB 3 only. It is checked at start-up and while running, and only steps down; replugging checks again. The screen blinks
-  when it switches while running.
+- **Weak USB 3 links** (some converters, docks and ports cannot carry 1080p60): the app steps down while macOS keeps its
+  1080p desktop. See [Weak USB 3 connections](#weak-usb-3-connections).
+
+## Weak USB 3 connections
+
+Uncompressed 1080p60 needs about 373 MB/s, and not every 5 Gbps path delivers it. When frames arrive late the app steps
+down, at start-up or while running. Choose what gives way in the menu under **When the connection is weak**:
+
+| Choice | What you get |
+|---|---|
+| **Sharp picture** (default) | 1080p in full color at 30 Hz, or up to 40 or 50 Hz if you pick that and your screen shows it |
+| **Smooth picture** | 720p at 60 Hz in full color |
+| **Sharp and smooth** | 1080p at 60 Hz in dithered 16-bit color |
+| **Compressed (experimental)** | 1080p in full color, compressed; it can freeze for a moment now and then, and lowers the refresh rate if it must |
+
+720p is the last resort for all of them. The app only steps **down**: replug the adapter to have the link checked again.
+A change of size or refresh rate blanks the screen for a moment. This is for USB 3 only.
 
 ## Not finished
 
-- **Slow USB paths.** A path too slow even for 720p still fails; there is no compressed last resort yet (#22).
-- **Compressed 24-bit on USB 3** (hidden setting) can stall: the chip stops taking data until the stream is restarted. The
-  app restarts it within about 100 ms (#5, #18).
+- **Very slow paths.** A path too slow even for 720p raw still fails.
+- **After a long sleep** the picture can take about a minute to return (#33).
 - **A macOS prompt** about files on a removable volume appears at start-up, from the adapter's installer drive (#21).
 - **Updates are easy to miss:** a new release only changes the menu text (#20).
 - Not supported: DDC/CI input switching (#2), other FL2000 variants, multiple adapters.
@@ -70,14 +79,15 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 ## The menu-bar app
 
 - Starts the extra display when the adapter is plugged in and reconnects after it is unplugged and replugged.
-- **Picture format is automatic:** plain **24-bit** on a USB 3 link (1080p60). On a USB 2.0 link (a USB 2.0 cable or hub) the app uses compressed **720p60** by default; 800x600 and 1080p30 are also offered. 1080p60 needs USB 3. If the link stalls, the app restarts the stream within about 100 ms.
+- **Picture format is automatic:** plain **24-bit** on a USB 3 link (1080p60), stepping down if the link is weak. On a USB 2.0 link (a USB 2.0 cable or hub) the app uses compressed **720p60** by default; 800x600 and 1080p30 are also offered. 1080p60 needs USB 3. If the link stalls, the app restarts the stream within about 100 ms.
 - **Resolution is chosen in System Settings > Displays** like any monitor (1080p, 720p and 640x480, plus the other
   progressive modes the monitor's EDID lists, up to 1920x1080 and 75 Hz; the app follows within a couple of seconds).
 - The display is named and identified from the monitor's own **EDID** (name, size, color primaries), so macOS treats it
   like that monitor and color management matches an identical monitor on another port.
 - **Night Shift and f.lux** tints are applied to the frames (the capture is taken before any tint).
 - The adapter's built-in installer drive is ejected when the app connects.
-- Menu: status, Enable extra display, Open at login, Show log (`~/Library/Logs/FL2000Display.log`, timestamped), Quit.
+- Menu: status, Enable extra display, HDMI audio, When the connection is weak, Open at login, Show log
+  (`~/Library/Logs/FL2000Display.log`, timestamped), Check for Updates, About, Quit.
 
 Arrange the display in System Settings > Displays like any other monitor.
 
@@ -91,6 +101,7 @@ deep queue, false = always the short queue with about 30 ms less delay but more 
 ```sh
 ./usbdisplay                      # 1080p until Ctrl-C (default 1 hour); raw 24-bit on USB 3, compressed on USB 2.0
 ./usbdisplay 300 720p             # 5 minutes at 720p
+./usbdisplay 300 1080p smooth     # weak link: give up sharpness (also: color, comp; 40 or 50 allow those rates)
 ```
 
 Quit the app first; only one program can hold the adapter. The command line uses the app's defaults; the app's hidden
@@ -113,8 +124,7 @@ settings are in the section above.
 4. Keeps two to six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a
    visible flicker. The queue is **adaptive**: it deepens at once after a late frame and relaxes after 90 quiet seconds.
    Every late frame is logged with whether the queue was full (bus-side) or had run dry (our side).
-5. Watches for stalls (the stream occasionally stops with no USB error) and restarts it, in about half a second for
-   uncompressed formats and about 100 ms for compressed ones.
+5. Watches for stalls (the stream occasionally stops with no USB error) and restarts it, typically within about 100 ms.
 6. Listens on the chip's interrupt endpoint and logs what it reports.
 
 ### The adapter on Windows
@@ -133,6 +143,9 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - A TV over HDMI: picture, and HDMI audio (HZD100) with a clean 1 kHz tone and music.
 - 0.4.6 with the two-frame queue: about 35 minutes on USB 3 with no stalls. Not yet tested with that queue on USB 2.0.
 - Long runs of 0.4.2 and 0.4.3 on the Dell with raw 24-bit: the app's 5-minute summaries reported no stalls.
+- Weak USB 3 link (0.4.7, one marginal path): each choice stepped down and held its picture; a 20 minute compressed run
+  had four brief freezes. Not yet checked on a fast link that nothing steps down when it should not.
+- USB 2.0 (0.4.7): eight starts at 720p and 800x600 with no stall.
 - Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. After a deep sleep the extra display can take
   longer to come back, and it appears only after you unlock.
 
@@ -141,13 +154,13 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 **Flicker and bandwidth**
 - **Anything else busy on the same USB path can cause flicker**, because the stream uses bulk transfers with no reserved
   bandwidth. Worst seen: sharing a chained hub with a DisplayLink dock chip. Plug the adapter into the dock's own port or
-  directly into the Mac. On a slow link, set the hidden `format` override to a compressed or 16-bit format.
+  directly into the Mac.
 - Rearranging displays causes a brief flash (macOS redraws everything at once).
 - The frame is resent 60 times a second even when nothing changes. CPU use is about 0 to 4% on a still screen and up to
   roughly 20% of one core while the picture is changing.
 - Each queued frame adds about 17 ms of delay. The queue starts at two frames and grows only when frames are late.
-- Some USB-C converters and docks connect at 5 Gbps but cannot carry uncompressed 1080p60 (about 373 MB/s), which shows as
-  stutter. Try another port or path (see issue #22).
+- Some USB-C converters and docks connect at 5 Gbps but cannot carry uncompressed 1080p60; the app then steps down (see
+  [Weak USB 3 connections](#weak-usb-3-connections)). Another port or path may carry it in full.
 
 **Picture**
 - The compressed formats are lossy or limited (15-bit, or 8-8-7 bits for compressed 24-bit) and can show banding.
@@ -180,8 +193,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Planned
 
-- Fix the removable-volume prompt (#21).
 - Standard update notifications (#20).
+- Fix the removable-volume prompt (#21) and the slow return after sleep (#33).
 - Work out what the chip's interrupt reports mean (#10).
 - DDC/CI input switching (#2): blocked, no way found yet through this adapter.
 
