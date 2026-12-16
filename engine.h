@@ -45,6 +45,19 @@ const char *fl_requested_mode(void);
 // Returns 0 on success; otherwise -1 with a message in err, and everything is cleaned up.
 int fl_start(const char *mode, enum fl_format format, char *err, size_t errlen);
 
+// What to give up when a USB 3 link cannot carry 1080p60: speed (1080p at 30 Hz, or 40/50 Hz if allowed because the
+// monitor takes them; the default), sharpness (send 720p) or color (1080p in 16-bit). 720p is the safety net for all
+// three. macOS keeps its 1080p display. Takes effect at the next fl_start().
+// FL_USE_COMPRESSION (experimental) keeps 1080p and 24-bit color by compressing, then lowers the refresh rate as for
+// speed. Compressed frames can stall the chip; the stream is restarted when that happens.
+enum fl_weak { FL_GIVE_UP_SPEED = 0, FL_GIVE_UP_SHARPNESS, FL_GIVE_UP_COLOR, FL_USE_COMPRESSION };
+// 1 if the running stream is on a USB 2 link, where none of this applies.
+int fl_usb2(void);
+void fl_set_weak(int give_up, int allow_40, int allow_50);
+// NULL while sending what was asked for; otherwise what is being sent because the link is too slow. The engine only
+// steps down; the next fl_start() checks the link again.
+const char *fl_weak_link(void);
+
 // Size in bytes of the most recently prepared frame.
 unsigned fl_frame_size(void);
 

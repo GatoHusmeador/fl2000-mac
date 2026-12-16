@@ -171,8 +171,9 @@ static void it_wr_bank1(unsigned reg, uint8_t v) { it_upd(0x0F, 1, 1); it_wr(reg
 static uint8_t it_rd_bank1(unsigned reg) { it_upd(0x0F, 1, 1); uint8_t v = it_rd(reg & 0xff); it_upd(0x0F, 1, 0); return v; }
 static void audio_setup(const char *mode) {
     // AVI infoframe: RGB, 16:9, full-range RGB (our pixels are full range), the mode's CEA code
-    unsigned vic = !strcmp(mode, "1080p") ? 16 : !strcmp(mode, "720p") ? 4 : !strcmp(mode, "480p") ? 1 : 0;
-    uint8_t avi[5] = { 0x10, (uint8_t)(vic ? 0xa8 : 0x88), 0x08, (uint8_t)vic, 0x00 };
+    unsigned vic = !strcmp(mode, "1080p") ? 16 : !strcmp(mode, "1080p30") ? 34 : !strcmp(mode, "1080p50") ? 31 : !strcmp(mode, "720p") ? 4 : !strcmp(mode, "480p") ? 1 : 0;
+    int wide = !strncmp(mode, "1080p", 5) || !strcmp(mode, "720p");
+    uint8_t avi[5] = { 0x10, (uint8_t)(wide ? 0xa8 : 0x88), 0x08, (uint8_t)vic, 0x00 };
     unsigned sum = 0x82 + 0x02 + 0x0d; for (int i = 0; i < 5; i++) sum += avi[i];
     for (int i = 0; i < 5; i++) it_wr_bank1(0x158 + i, avi[i]);
     it_wr_bank1(0x15D, (uint8_t)(0x100 - (sum & 0xff)));
@@ -252,6 +253,8 @@ static const struct mode modes[] = {
     {"480p", 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0, 0},
     {"800x600", 40000, 800, 840, 968, 1056, 600, 601, 605, 628, 1, 1},      // VESA SVGA 60 Hz: the size used for a USB 2.0 link
     {"1080p30", 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},   // CEA 1080p30: half the pixel clock of 1080p60 (test only)
+    {"1080p40", 99000, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1},    // 1080p60 timing at two thirds of the clock (fallback only)
+    {"1080p50", 148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, 1, 1},  // CEA 1080p50 (fallback only)
 };
 
 static int mode_calc(struct mode *m, struct pll *p) {
@@ -336,7 +339,7 @@ static void add_detailed(const uint8_t *d) {                  // an 18-byte deta
 static void build_modes(void) {
     navail = 0;
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
-        if (strcmp(modes[i].name, "800x600") && strcmp(modes[i].name, "1080p30")) add_mode(modes[i]);
+        if (strcmp(modes[i].name, "800x600") && strcmp(modes[i].name, "1080p30") && strcmp(modes[i].name, "1080p40") && strcmp(modes[i].name, "1080p50")) add_mode(modes[i]);
     if (!edid.valid) return;
     const uint8_t *b = edid_raw;
     for (int o = 54; o < 126; o += 18) add_detailed(b + o);
@@ -473,6 +476,43 @@ static pthread_t events_thread;
 static int acquire_latest(void) { pthread_mutex_lock(&mu); int b = latest; users[b]++; pthread_mutex_unlock(&mu); return b; }
 static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mutex_unlock(&mu); }
 
+// Weak-link fallback: when the link cannot carry 1080p60 raw, something has to give: sharpness (720p), speed (1080p at
+// a lower refresh rate) or color (16-bit). macOS keeps its 1080p desktop throughout. It only steps down; the next
+// fl_start() checks the link again.
+#define WEAK_START_FPS 57.0                                 // start-up check: fewer frames a second than this
+#define WEAK_RUN_FRACTION 0.917                             // while streaming: less than this share of the refresh rate, two seconds running
+#define WEAK_HEADROOM 1.05                                  // a fallback is chosen only if the measured rate exceeds its need by this
+enum { OUT_FULL, OUT_720, OUT_30, OUT_40, OUT_50, OUT_16, OUT_C60, OUT_C50, OUT_C40, OUT_C30, NOUT };
+enum { SET_FULL, SET_720, SET_16, NSET };                   // one set of frame buffers per frame size
+static const struct out { const char *mode; int set; unsigned bytes_per_pixel, hz; const char *label; int packed; } outs[NOUT] = {   // packed: compressed 24-bit
+    { "1080p",   SET_FULL, 3, 60, "1080p" },
+    { "720p",    SET_720,  3, 60, "720p" },
+    { "1080p30", SET_FULL, 3, 30, "1080p at 30 Hz" },
+    { "1080p40", SET_FULL, 3, 40, "1080p at 40 Hz" },
+    { "1080p50", SET_FULL, 3, 50, "1080p at 50 Hz" },
+    { "1080p",   SET_16,   2, 60, "1080p in 16-bit color" },
+    { "1080p",   SET_FULL, 3, 60, "1080p compressed", 1 },
+    { "1080p50", SET_FULL, 3, 50, "1080p compressed at 50 Hz", 1 },
+    { "1080p40", SET_FULL, 3, 40, "1080p compressed at 40 Hz", 1 },
+    { "1080p30", SET_FULL, 3, 30, "1080p compressed at 30 Hz", 1 },
+};
+static struct mode out_mode[NOUT]; static struct pll out_pll[NOUT]; static int out_ok[NOUT];
+static volatile int cur_out = OUT_FULL;
+static volatile unsigned out_hz = 60;                       // refresh rate of the signal sent to the monitor
+static int weak_give_up = FL_GIVE_UP_SPEED, weak_40, weak_50;
+static unsigned desk_w, desk_h;                             // the size of the display macOS sees
+static int fb_possible;
+static uint8_t *set_bufs[NSET][NBUF]; static NSMutableData *set_io[NSET][NBUF];   // the sets not in use
+static int cur_set = SET_FULL;
+static dispatch_queue_t capq;                               // the capture queue; also used to change buffers safely
+static CVPixelBufferRef last_pb;                            // the latest captured picture, used only on the capture queue
+static uint64_t chk_at; static unsigned long chk_frames; static int chk_slow, chk_stalls;
+static void load_set(int n);                                 // defined further down
+static void set_level(int n);
+void fl_set_weak(int give_up, int allow_40, int allow_50) { weak_give_up = give_up; weak_40 = allow_40; weak_50 = allow_50; }
+int fl_usb2(void) { return usb2; }
+const char *fl_weak_link(void) { return cur_out == OUT_FULL ? NULL : outs[cur_out].label; }
+
 // The chip reports events on a 1-byte interrupt endpoint (0x83 on interface 2). Read it and log it so each late frame can be matched with what the chip itself says. Optional: no
 // interface 2 just means no chip reports.
 #define EP_INT 0x83
@@ -583,11 +623,11 @@ static void frame_done(struct slot *sl, int result) {
         comp_seq = my_seq + 1; sl->t_sub = 0;
         if (pthread_equal(pthread_self(), events_thread)) ev_cbs++; else off_thread_cbs++;
         if (sl->fresh && buf_t[sl->buf] && now > buf_t[sl->buf]) { uint64_t l = now - buf_t[sl->buf]; lat_sum += l; lat_n++; if (l > lat_max) lat_max = l; }
-        if (prev && now - prev > 20000000ull && frames_done > 120 && now > settle_until) jit20++;
-        if (prev && now - prev > 25000000ull && frames_done > 120 && now > settle_until) {
+        if (prev && now - prev > 1200000000ull / out_hz && frames_done > 120 && now > settle_until) jit20++;
+        if (prev && now - prev > 1500000000ull / out_hz && frames_done > 120 && now > settle_until) {
             late_ring[late_n % 32] = (struct late_rec){ (now - prev) / 1e6f, (int)inflight, active_slots, buflen[sl->buf] / 1024, captured, now, my_seq };
             late_n++;
-            if ((now - prev) / 1e6 > (active_slots - 1) * 16.667) late_events++;      // only a gap the queued frames cannot cover is a real stall
+            if ((now - prev) / 1e6 > (active_slots - 1) * 1000.0 / out_hz) late_events++;      // only a gap the queued frames cannot cover is a real stall
         }
         prev = now;
     }
@@ -941,11 +981,12 @@ static NSString *gpu_src = @
 "    u[i]=((r&0xf8)<<8)|((g&0xfc)<<3)|(bb>>3); }\n"
 "  uint base=gid*4; o[base]=u[2];o[base+1]=u[3];o[base+2]=u[0];o[base+3]=u[1]; }\n";
 void fl_set_gpu(int on) { gpu_wanted = on; }
+static id<MTLBuffer> set_gbuf[NSET][NBUF];
 static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565;
 static CVMetalTextureCacheRef gtc; static id<MTLBuffer> gbuf[NBUF];
 static uint8_t *gpu_scratch;
 static void gpu_teardown(void) {
-    for (int i = 0; i < NBUF; i++) gbuf[i] = nil;
+    for (int i = 0; i < NBUF; i++) { gbuf[i] = nil; for (int k = 0; k < NSET; k++) set_gbuf[k][i] = nil; }
     if (gtc) { CFRelease(gtc); gtc = NULL; }
     gq = nil; gp24 = gp565 = nil; gdev = nil;
     free(gpu_scratch); gpu_scratch = NULL; gpu_on = 0;
@@ -984,6 +1025,7 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
     }
 }
 
+static void emit_frame(CVPixelBufferRef pb);
 @interface Cap : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 @implementation Cap
@@ -998,6 +1040,16 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
     if (!pb) return;
     captured++;
     if (CVPixelBufferGetWidth(pb) != W || CVPixelBufferGetHeight(pb) != H) return;
+    if (fb_possible) { CVPixelBufferRetain(pb); CVPixelBufferRelease(last_pb); last_pb = pb; }
+    emit_frame(pb);
+}
+- (void)stream:(SCStream *)st didStopWithError:(NSError *)e {
+    printf("capture stopped: %s\n", e.localizedDescription.UTF8String); fflush(stdout);
+    cap_dead = 1;
+}
+@end
+// Convert or compress a captured picture into a free buffer and make it the next one sent. Capture queue only.
+static void emit_frame(CVPixelBufferRef pb) {
     int idx = -1;
     pthread_mutex_lock(&mu);
     for (int i = 0; i < NBUF; i++) if (i != latest && users[i] == 0) { idx = i; break; }
@@ -1025,11 +1077,6 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
     buf_t[idx] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); buf_sent[idx] = 0;
     pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
 }
-- (void)stream:(SCStream *)st didStopWithError:(NSError *)e {
-    printf("capture stopped: %s\n", e.localizedDescription.UTF8String); fflush(stdout);
-    cap_dead = 1;
-}
-@end
 
 // ---------------- test mode: replay made-up desktop pictures, no virtual display or capture ----------------
 #define REPLAY_N 90
@@ -1087,6 +1134,11 @@ void fl_stop(void) {
     }
     if (off_thread_cbs && !io_on) printf("completions handled outside our events thread: %lu\n", off_thread_cbs);
     chip_events_stop();
+    load_set(SET_FULL);
+    CVPixelBufferRelease(last_pb); last_pb = NULL;
+    for (int k = SET_720; k < NSET; k++)
+        for (int i = 0; i < NBUF; i++) { set_gbuf[k][i] = nil; if (!set_io[k][i]) free(set_bufs[k][i]); set_io[k][i] = nil; set_bufs[k][i] = NULL; }
+    cur_out = OUT_FULL; fb_possible = 0;
     if (st_h && !dev_gone) { io_err = 0; fl_upd(R_RST, 1u << 15, 1u << 15); }   // blank the output
     if (st_claimed) { libusb_release_interface(h, 0); st_claimed = 0; }
     if (st_h) { libusb_close(h); h = NULL; st_h = 0; }
@@ -1101,6 +1153,148 @@ void fl_stop(void) {
 #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); fl_stop(); return -1; } while (0)
 
 unsigned fl_frame_size(void) { return last_size; }
+
+static void prog_timing(struct mode m, struct pll modepll) {
+    set_pll(&modepll);
+    fl_wr(R_HS1, (m.hd << 16) | m.ht);
+    fl_wr(R_HS2, ((m.hse - m.hss) << 16) | (m.ht - m.hss + 1));
+    fl_wr(R_VS1, (m.vd << 16) | m.vt);
+    unsigned vstart = m.vt - m.vss + 1;
+    fl_wr(R_VS2, ((m.vse - m.vss) << 16) | vstart | ((vstart < 1023 ? vstart : 1023) << 20));
+    fl_upd(R_PXCLK, (1u << 2) | (1u << 3), (m.hpos << 2) | (m.vpos << 3));
+    fl_upd(R_PXCLK, (1u << 13) | (1u << 1) | (1u << 6) | (1u << 25) | (1u << 31) | (1u << 24) | (1u << 26) | (1u << 27) | (1u << 0), 0);
+    fl_upd(R_PXCLK, 1u << 0, 1u << 0);
+    fl_upd(R_PXCLK, 1u << 6, 0);
+    if (compressed) {
+        if (!comp24) fl_upd(R_PXCLK, 1u << 31, 1u << 31);   // RGB555 wire format (24-bit mode: no format bit)
+        fl_upd(R_PXCLK, 1u << 24, 1u << 24);            // hardware decompression
+    } else if (bpp == 2) fl_upd(R_PXCLK, 1u << 6, 1u << 6);   // RGB565 wire format
+    fl_upd(R_PXCLK, 1u << 7, 1u << 7);
+    fl_upd(R_ACLK, (1u << 29) | (1u << 27) | (1u << 28) | (1u << 24), (1u << 28) | (1u << 24));
+    fl_upd(0x801C, 0x3FFF0000, 0);
+    fl_upd(R_USB_LPM, 1u << 13, 1u << 13);
+}
+static void prog_bridge(struct mode m) {
+    int high = m.clock_khz > 80000;
+    it_wr(0xCD, 0x00); it_wr(0xC0, 0x00);
+    it_upd(0x0F, 1u << 4, 1u << 4);
+    it_wr(0x70, 0x01); it_wr(0x72, 0x00); it_wr(0x61, 0x10);
+    it_upd(0x62, 0x80 | 0x10, high ? 0x80 : 0x10);
+    it_upd(0x64, 0x80 | 0x08, high ? 0x80 : 0x08);
+    it_upd(0x64, 0x01, high ? 0 : 0x01);
+    it_upd(0x68, 0x10, high ? 0 : 0x10);
+    it_upd(0x04, 0x20 | 0x08, 0);
+    it_wr(0x61, 0x00);
+    it_upd(0x0F, 1u << 4, 0);
+    it_upd(0xC1, 0x01, 0);
+    it_wr(0xC6, 0x03);
+}
+
+// Stop resubmitting and let the queued frames finish. Returns 0 if they did not within a second.
+static int pause_stream(void) {
+    paused = 1;
+    for (int i = 0; i < 1000 && inflight > 0; i++) usleep(1000);
+    return inflight <= 0;
+}
+static void resume_stream(void) {
+    paused = 0;
+    for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
+}
+static void load_set(int n) {
+    if (n == cur_set) return;
+    for (int i = 0; i < NBUF; i++) {
+        set_bufs[cur_set][i] = bufs[i]; set_io[cur_set][i] = io_data[i]; set_gbuf[cur_set][i] = gbuf[i];
+        bufs[i] = set_bufs[n][i]; io_data[i] = set_io[n][i]; gbuf[i] = set_gbuf[n][i];
+        set_bufs[n][i] = NULL; set_io[n][i] = nil; set_gbuf[n][i] = nil;
+    }
+    cur_set = n;
+}
+static double out_need(int o) { return (double)out_mode[o].hd * out_mode[o].vd * outs[o].bytes_per_pixel * outs[o].hz; }
+// Which output to step down to, given the bytes a second the link has just shown. -1: nothing smaller to go to.
+static int pick_output(double rate) {
+    if (weak_give_up == FL_USE_COMPRESSION) {
+        // Compressed frames vary in size, so the rate says little: take the next step each time, and 720p raw last.
+        static const int ladder[] = { OUT_C60, OUT_C50, OUT_C40, OUT_C30, OUT_720 };
+        int at = -1;
+        for (int i = 0; i < 5; i++) if (ladder[i] == cur_out) at = i;
+        for (int i = at + 1; i < 5; i++) if (out_ok[ladder[i]]) return ladder[i];
+        return -1;
+    }
+    int want[4], n = 0;
+    if (weak_give_up == FL_GIVE_UP_SPEED) { if (weak_50) want[n++] = OUT_50; if (weak_40) want[n++] = OUT_40; want[n++] = OUT_30; }
+    else if (weak_give_up == FL_GIVE_UP_COLOR) want[n++] = OUT_16;
+    want[n++] = OUT_720;                                    // the safety net: needs the least of all
+    int smallest = -1;
+    for (int i = 0; i < n; i++) {
+        int o = want[i];
+        if (!out_ok[o] || out_need(o) >= out_need(cur_out)) continue;
+        if (out_need(o) * WEAK_HEADROOM <= rate) return o;
+        smallest = o;
+    }
+    return smallest;
+}
+// The chip's wire format only: the monitor keeps its signal, so nothing blinks.
+static void prog_format(void) {
+    fl_upd(R_PXCLK, (1u << 6) | (1u << 24), (bpp == 2 ? 1u << 6 : 0) | (compressed ? 1u << 24 : 0));
+    fl_upd(R_PXCLK, 1u << 12, 1u << 12);                    // clear the line-buffer flags
+}
+static void emit_frame(CVPixelBufferRef pb);
+// Nothing may be in flight or being converted: change the frame buffers to what output o needs.
+static void use_output(int o) {
+    load_set(outs[o].set);
+    cur_out = o; out_hz = outs[o].hz; W = out_mode[o].hd; H = out_mode[o].vd;
+    bpp = outs[o].bytes_per_pixel; dither = 1; frame_bytes = ((W * H * bpp) + 7) & ~7u; latest = 0;
+    for (int i = 0; i < NBUF; i++) { memset(bufs[i], 0, frame_bytes); buflen[i] = frame_bytes; }
+    if (outs[o].packed) {                                   // compressed frames go out at their own length
+        compressed = comp24 = 1;
+        for (int i = 0; i < NBUF; i++) buflen[i] = finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H));
+    } else compressed = comp24 = 0;
+    last_size = buflen[0];
+    if (last_pb && CVPixelBufferGetWidth(last_pb) == W && CVPixelBufferGetHeight(last_pb) == H) emit_frame(last_pb);   // or a still screen stays black
+    fastwd_ms = 3000 / out_hz > FASTWD_MIN_MS ? 3000 / out_hz : FASTWD_MIN_MS;
+}
+// While streaming. A change of size or refresh rate makes the monitor re-sync, so the screen goes blank for a moment.
+static void fall_back(int o) {
+    pthread_mutex_lock(&wd_mu);
+    int resync = strcmp(outs[o].mode, outs[cur_out].mode) != 0;      // a different size or refresh rate
+    __block int ok = 0;
+    dispatch_sync(capq, ^{ ok = pause_stream(); if (ok) use_output(o); });
+    if (ok) {
+        if (resync) { prog_timing(out_mode[o], out_pll[o]); fl_upd(R_PXCLK, 1u << 12, 1u << 12); }
+        else prog_format();
+        if (buf_level < 1 && !depth_fixed) set_level(1);    // a weak link keeps at least three frames queued
+    }
+    resume_stream();
+    if (ok) {
+        if (resync) {
+        usleep(300000);
+        prog_bridge(out_mode[o]);
+        if (audio_on) audio_setup(out_mode[o].name);
+        scfg.width = W; scfg.height = H;
+        [stream updateConfiguration:scfg completionHandler:^(NSError *e) { if (e) printf("could not resize the capture: %s\n", e.localizedDescription.UTF8String); }];
+        }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        settle_until = now + 3000000000ull; t_last_done = now; fw_armed_at = frames_done + 30;
+        printf("weak link: now sending %s\n", outs[o].label);
+    } else printf("weak link: could not pause the stream; staying as it is\n");
+    fflush(stdout);
+    pthread_mutex_unlock(&wd_mu);
+}
+static void check_link(void) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!fb_possible || now < settle_until) { chk_at = 0; return; }
+    if (chk_at && now - chk_at < 1000000000ull) return;
+    if (chk_at) {
+        double fps = (frames_done - chk_frames) * 1e9 / (now - chk_at);
+        chk_slow = stall_events == chk_stalls && fps < out_hz * WEAK_RUN_FRACTION ? chk_slow + 1 : 0;   // a stall restart is not a slow link
+        if (chk_slow >= 2) {
+            int o = pick_output(fps * frame_bytes);
+            if (o >= 0) { printf("weak link: %.0f of %u frames a second\n", fps, out_hz); fall_back(o); }
+            chk_slow = 0;
+        }
+    }
+    chk_at = now; chk_frames = frames_done; chk_stalls = stall_events;
+}
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
     fl_present();                                           // reads the link speed
@@ -1133,7 +1327,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     h = libusb_open_device_with_vid_pid(ctx, 0x1d5c, 0x2000);
     if (!h) FAIL("adapter not found (plugged in?)");
     st_h = 1;
-    io_on = io_wanted && !compressed && nch == 1 && iousb_open();
+    io_on = io_wanted && !compressed && weak_give_up != FL_USE_COMPRESSION && nch == 1 && iousb_open();   // its buffers are one fixed length
     if (!io_on) {
         if (libusb_claim_interface(h, 0) || libusb_set_interface_alt_setting(h, 0, 1)) FAIL("cannot claim the adapter (another copy running?)");
         st_claimed = 1;
@@ -1167,6 +1361,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, "720p")) m = modes[i];
     }
     cur_mode = m.name; cur_hz = mode_hz(&m);
+    desk_w = m.hd; desk_h = m.vd; cur_out = OUT_FULL; out_hz = cur_hz; cur_set = SET_FULL; fb_possible = 0; chk_at = 0; chk_slow = 0;
     if (cur_hz && 3000 / cur_hz > fastwd_ms) fastwd_ms = 3000 / cur_hz;     // never less than three frame periods
     W = m.hd; H = m.vd; frame_bytes = ((W * H * bpp) + 7) & ~7u;
 
@@ -1185,31 +1380,47 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
                   : compressed ? finish_stream((uint16_t *)bufs[i], put_run_end((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
     }
     last_size = buflen[0];
+    // what to fall back to, and the extra frame buffers, in case the link turns out to be too slow for 1080p60
+    fb_possible = format == FL_RGB888 && !usb2 && !strcmp(m.name, "1080p") && cur_hz == 60;
+    for (int o = 0; o < NOUT; o++) {
+        out_ok[o] = 0;
+        for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, outs[o].mode)) out_mode[o] = modes[i];
+        mode_quiet = 1; out_ok[o] = !mode_calc(&out_mode[o], &out_pll[o]); mode_quiet = 0;
+    }
+    if (!out_ok[OUT_720]) fb_possible = 0;
+    for (int k = SET_720; fb_possible && k < NSET; k++) {
+        if (k == SET_16 && weak_give_up != FL_GIVE_UP_COLOR) continue;
+        int o = k == SET_720 ? OUT_720 : OUT_16;
+        size_t len = (size_t)out_mode[o].hd * out_mode[o].vd * outs[o].bytes_per_pixel;
+        for (int i = 0; i < NBUF; i++) {
+            if (io_on) {
+                NSError *e = nil;
+                set_io[k][i] = [io_intf ioDataWithCapacity:len error:&e];
+                set_bufs[k][i] = set_io[k][i].mutableBytes;
+                if (!set_bufs[k][i] || ((uintptr_t)set_bufs[k][i] & 16383)) { fb_possible = 0; break; }
+            }
+            else if (posix_memalign((void **)&set_bufs[k][i], 16384, (len + 16 + 16383) & ~(size_t)16383)) { set_bufs[k][i] = NULL; fb_possible = 0; break; }
+            memset(set_bufs[k][i], 0, len);
+        }
+    }
+    if (weak_give_up != FL_GIVE_UP_COLOR) out_ok[OUT_16] = 0;
     gpu_on = gpu_wanted && !compressed && (bpp == 3 || (bpp == 2 && dither));
     if (gpu_on) {
         if (gpu_setup()) printf("GPU conversion on (%s)\n", bpp == 3 ? "24-bit" : "16-bit dithered");
         else { gpu_teardown(); printf("GPU setup failed; using the CPU\n"); }
         fflush(stdout);
     }
+    for (int k = SET_720; gpu_on && fb_possible && k < NSET; k++) {
+        if (!set_bufs[k][0]) continue;
+        int o = k == SET_720 ? OUT_720 : OUT_16;
+        size_t len = ((size_t)out_mode[o].hd * out_mode[o].vd * outs[o].bytes_per_pixel + 16383) & ~(size_t)16383;
+        for (int i = 0; i < NBUF; i++) {
+            set_gbuf[k][i] = [gdev newBufferWithBytesNoCopy:set_bufs[k][i] length:len options:MTLResourceStorageModeShared deallocator:nil];
+            if (!set_gbuf[k][i]) fb_possible = 0;
+        }
+    }
 
-    set_pll(&modepll);
-    fl_wr(R_HS1, (m.hd << 16) | m.ht);
-    fl_wr(R_HS2, ((m.hse - m.hss) << 16) | (m.ht - m.hss + 1));
-    fl_wr(R_VS1, (m.vd << 16) | m.vt);
-    unsigned vstart = m.vt - m.vss + 1;
-    fl_wr(R_VS2, ((m.vse - m.vss) << 16) | vstart | ((vstart < 1023 ? vstart : 1023) << 20));
-    fl_upd(R_PXCLK, (1u << 2) | (1u << 3), (m.hpos << 2) | (m.vpos << 3));
-    fl_upd(R_PXCLK, (1u << 13) | (1u << 1) | (1u << 6) | (1u << 25) | (1u << 31) | (1u << 24) | (1u << 26) | (1u << 27) | (1u << 0), 0);
-    fl_upd(R_PXCLK, 1u << 0, 1u << 0);
-    fl_upd(R_PXCLK, 1u << 6, 0);
-    if (compressed) {
-        if (!comp24) fl_upd(R_PXCLK, 1u << 31, 1u << 31);   // RGB555 wire format (24-bit mode: no format bit)
-        fl_upd(R_PXCLK, 1u << 24, 1u << 24);            // hardware decompression
-    } else if (bpp == 2) fl_upd(R_PXCLK, 1u << 6, 1u << 6);   // RGB565 wire format
-    fl_upd(R_PXCLK, 1u << 7, 1u << 7);
-    fl_upd(R_ACLK, (1u << 29) | (1u << 27) | (1u << 28) | (1u << 24), (1u << 28) | (1u << 24));
-    fl_upd(0x801C, 0x3FFF0000, 0);
-    fl_upd(R_USB_LPM, 1u << 13, 1u << 13);
+    prog_timing(m, modepll);
     if (io_err) FAIL("USB register access failed");
 
     if (io_on) [io_pipe clearStallWithError:nil]; else libusb_clear_halt(h, EP_OUT);
@@ -1232,20 +1443,24 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         submit_pair(&slots[i]);
     }
     usleep(300000);
+    if (fb_possible) {                              // before the monitor is switched on, so a fallback here is not seen
+        unsigned long f0 = frames_done; uint64_t p0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        usleep(1000000);
+        double fps = (frames_done - f0) * 1e9 / (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - p0);
+        printf("link check: %.0f frames a second at 1080p\n", fps);
+        int o = fps < WEAK_START_FPS ? pick_output(fps * frame_bytes) : -1;
+        if (o >= 0 && pause_stream()) {
+            use_output(o);
+            prog_timing(out_mode[o], out_pll[o]);
+            fl_upd(R_PXCLK, 1u << 12, 1u << 12);
+            m = out_mode[o];
+            if (buf_level < 1 && !depth_fixed) { buf_level = 1; active_slots = (int)frames_for_level(1); }
+            printf("weak link: sending %s\n", outs[o].label);
+        }
+        if (paused) { resume_stream(); usleep(300000); }
+    }
 
-    int high = m.clock_khz > 80000;
-    it_wr(0xCD, 0x00); it_wr(0xC0, 0x00);
-    it_upd(0x0F, 1u << 4, 1u << 4);
-    it_wr(0x70, 0x01); it_wr(0x72, 0x00); it_wr(0x61, 0x10);
-    it_upd(0x62, 0x80 | 0x10, high ? 0x80 : 0x10);
-    it_upd(0x64, 0x80 | 0x08, high ? 0x80 : 0x08);
-    it_upd(0x64, 0x01, high ? 0 : 0x01);
-    it_upd(0x68, 0x10, high ? 0 : 0x10);
-    it_upd(0x04, 0x20 | 0x08, 0);
-    it_wr(0x61, 0x00);
-    it_upd(0x0F, 1u << 4, 0);
-    it_upd(0xC1, 0x01, 0);
-    it_wr(0xC6, 0x03);
+    prog_bridge(m);
     if (audio_on) { audio_setup(m.name); usleep(1500000); audio_report(); }
     if (io_err) FAIL("USB register access failed (bridge setup)");
     printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
@@ -1257,7 +1472,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
 retry_virtual_display:;
     __block CGVirtualDisplay *vd = nil;
     __block BOOL vok = NO;
-    unsigned vw = W, vh = H;
+    unsigned vw = desk_w, vh = desk_h;             // macOS keeps this size even when less is sent
     on_main(^{
         CGVirtualDisplayDescriptor *d = [[CGVirtualDisplayDescriptor alloc] init];
         d.name = edid.valid && edid.name[0] ? [NSString stringWithUTF8String:edid.name] : @"USB display (FL2000)";
@@ -1327,14 +1542,13 @@ retry_virtual_display:;
                               serr ? serr.localizedDescription.UTF8String : "not offered");
     SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-    cfg.width = W; cfg.height = H; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
-    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = capture_depth_for_level(buf_level); cfg.showsCursor = YES; scfg = cfg;
+    cfg.width = W; cfg.height = H; cfg.scalesToFit = YES; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
+    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = capture_depth_for_level(buf_level) + fb_possible; cfg.showsCursor = YES; scfg = cfg;
     cap = [[Cap alloc] init];
     stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
     NSError *e2 = nil;
     // Must be a SERIAL queue: on a concurrent one, two frames arriving together during animation
     // could be written into the same buffer while it is being sent.
-    static dispatch_queue_t capq;
     if (!capq) capq = dispatch_queue_create("fl2000.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     [stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:capq error:&e2];
     if (e2) FAIL("capture setup failed: %s", e2.localizedDescription.UTF8String);
@@ -1423,7 +1637,7 @@ static void update_tint(void) {
 // Adaptive buffering: a late frame is a visible flash, so deepen the queue at once and relax after 90 quiet seconds.
 static void set_level(int n) {
     buf_level = n; active_slots = (int)frames_for_level(n);
-    scfg.queueDepth = capture_depth_for_level(n);
+    scfg.queueDepth = capture_depth_for_level(n) + fb_possible;
     [stream updateConfiguration:scfg completionHandler:^(NSError *e) { if (e) printf("could not change the capture queue: %s\n", e.localizedDescription.UTF8String); }];
 }
 static void report_late(void) {              // runs on the engine thread: printing from the USB thread could delay it
@@ -1434,7 +1648,7 @@ static void report_late(void) {              // runs on the engine thread: print
         if (comp_seq < r.seq + 8 && nowns - r.at < 500000000ull) break;      // wait until the frames after it are in the trace
         // The chip scans out one frame per 16.7 ms. With N frames queued it can bridge a completion gap of about (N-1) frames;
         // a longer gap is a real stall (the chip had nothing to show), a shorter one is only a late completion report.
-        int real = r.gap_ms > (r.active - 1) * 16.667f;
+        int real = r.gap_ms > (r.active - 1) * 1000.0f / out_hz;
         if (real) late_bus++; else late_host++;
         printf("late frame: %.0f ms gap, %d of %d frames queued -> %s; %lu new captures since the last one; frame %u KB (real stalls %lu, report-only %lu so far)\n",
                r.gap_ms, r.inflight, r.active, real ? "REAL STALL: longer than the queued frames can cover" : "report only: the chip still had queued frames",
@@ -1496,7 +1710,7 @@ static void adapt_buffering(void) {
     if (late_events != adapt_seen) {
         adapt_seen = late_events; adapt_calm = now;
         if (buf_mode == 2 && !depth_fixed && buf_level < 4) { set_level(buf_level + 1); printf("late frame: buffering deepened to %u frames\n", frames_for_level(buf_level)); fflush(stdout); }
-    } else if (buf_mode == 2 && !depth_fixed && buf_level > 0 && now - adapt_calm > 90000000000ull) {
+    } else if (buf_mode == 2 && !depth_fixed && buf_level > (cur_out ? 1 : 0) && now - adapt_calm > 90000000000ull) {
         adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %u frames\n", frames_for_level(buf_level)); fflush(stdout);
     }
     for (int i = 0; i < active_slots; i++)                          // wake any spare slot that is now needed
@@ -1506,6 +1720,7 @@ static void adapt_buffering(void) {
 int fl_tick(void) {
     if (!running) return 0;
     adapt_buffering();
+    check_link();
     ++tint_poll;
     update_tint();
     if (tint_poll > 12 && tint_poll % 4 == 1 && vdisplay) {      // did the user pick another resolution in Displays settings?
@@ -1514,7 +1729,7 @@ int fl_tick(void) {
             unsigned w = (unsigned)CGDisplayModeGetWidth(dm), hh = (unsigned)CGDisplayModeGetHeight(dm);
             unsigned hz = (unsigned)(CGDisplayModeGetRefreshRate(dm) + 0.5);
             CGDisplayModeRelease(dm);
-            if (w != W || hh != H || (hz && hz != cur_hz))
+            if (w != desk_w || hh != desk_h || (hz && hz != cur_hz))
                 for (int k = 0; k < navail; k++)
                     if (avail[k].hd == w && avail[k].vd == hh && (!hz || mode_hz(&avail[k]) == hz)) { snprintf(req_mode, sizeof req_mode, "%s", avail[k].name); printf("resolution changed to %s in Displays settings\n", req_mode); return -3; }
         }

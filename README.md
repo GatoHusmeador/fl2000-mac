@@ -28,11 +28,17 @@ No kext or DriverKit extension, no reduced security needed.
 - A short frame queue (two frames, growing only when frames are late) for low delay.
 - HDMI audio, Night Shift and f.lux tints, the monitor's own name and colour from its EDID.
 - Unplug and replug, sleep and wake, and resolution changes from System Settings.
+- **Weak USB 3 links:** if 1080p60 cannot be carried, the app steps down and macOS keeps its 1080p desktop. You choose
+  how (menu, "When the connection is weak"): **Sharp picture** (1080p, full color, at 30 Hz, or up to 40/50 Hz if your
+  screen shows them; the default), **Smooth picture** (720p, full color) or **Sharp and smooth** (1080p60 in 16-bit
+  color). A fourth, experimental
+  choice, **Compressed**, keeps 1080p and full color and lowers the refresh rate only if it must; it can freeze for a
+  moment now and then. USB 3 only. It is checked at start-up and while running, and only steps down; replugging checks again. The screen blinks
+  when it switches while running.
 
 ## Not finished
 
-- **Slow USB paths.** Some USB-C converters and docks cannot carry uncompressed video and nothing tells you. See
-  [Known limitations](#known-limitations) and issue #22.
+- **Slow USB paths.** A path too slow even for 720p still fails; there is no compressed last resort yet (#22).
 - **USB 2.0** has one short stall just after start-up (#19), and has had less testing than USB 3.
 - **Compressed 24-bit on USB 3** (hidden setting) can stall: the chip stops taking data until the stream is restarted. The
   app restarts it within about 100 ms (#5, #18).
