@@ -8,33 +8,37 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Current release: 0.4.6.** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
-> our USB library's thread being scheduled late and is fixed in 0.4.1 (see [Still being worked on](#still-being-worked-on)).
-> Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
+> **Current release: [0.4.6](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
+> Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
-## Still being worked on
+## Install
 
-This is the honest list of what is not finished, so you know what to expect:
+1. Download the zip from the [latest release](https://github.com/GatoHusmeador/fl2000-mac/releases/latest) (Apple Silicon only).
+2. Unzip it and move **FL2000 Display** to Applications.
+3. Open it. The app is ad-hoc signed and not notarised, so macOS blocks it the first time: allow it under System Settings >
+   Privacy & Security > **Open Anyway**.
+4. Allow it under System Settings > Privacy & Security > **Screen & System Audio Recording** (it captures only its own
+   virtual display), then quit and reopen it.
+5. Plug the adapter in and connect a monitor to its HDMI port. If macOS asks how to use the new display, pick
+   **Extend Display**.
 
-- **Flicker (mostly fixed in 0.4.1).** Earlier builds logged 60 to 90 late frames an hour and called them "bus-side".
-  Most were in fact our USB library's event thread being woken late by macOS. Giving that thread real-time scheduling
-  (on by default) removed them in A/B tests: 0 late events in 4 x 10 minutes with it, 124 without; a 60-minute run with
-  the CPU and GPU saturated, and a 60-minute run at queue depth 3, were also clean. Long-term use, sleep/wake and
-  fullscreen video still need more testing. Windows on the same hardware was *mostly* stable, not perfect.
-- **Chip event reports (new, unproven).** The chip reports events on a 1-byte interrupt endpoint (0x83, interface 2).
-  The app now listens and logs each one next to the late-frame lines.
-  What the byte values mean is not known yet.
-- **Compressed 24-bit (experimental, hidden, not recommended).** On a USB 3 link raw 24-bit is stable and compression
-  gains nothing. Compressed streams sometimes make the chip stop taking data mid-frame (it still answers control
-  requests; only restarting the stream recovers it). The vendor's own Windows driver with compression switched on shows
-  the same stalls (about 2 seconds each), so this looks like a chip-side problem, not just our encoder. Test streams
-  made only of literals, or only of short runs, ran 40 minutes clean, so it depends on the picture content; how often
-  it happens varies from session to session. In later tests with real content, compressed 1080p at 60 Hz stalled 7 times
-  in 30 minutes and at 30 Hz 3 times, so halving the pixel clock did not stop it. Single-bit changes to the pixel clock
-  register made no visible difference in short tests. Compression stays off by default.
-- **GPU encoding for the compressed formats** (the raw formats are already converted on the GPU; see below).
-- **Sleep/wake:** the freeze seen in 0.4.3 is fixed in 0.4.4; so far tested through one overnight sleep.
-- **Not done yet:** DDC/CI input switching, other FL2000 variants.
+## What works
+
+- 1080p60 uncompressed 24-bit on a USB 3 link; compressed 720p60 on a USB 2.0 link.
+- A short frame queue (two frames, growing only when frames are late) for low delay.
+- HDMI audio, Night Shift and f.lux tints, the monitor's own name and colour from its EDID.
+- Unplug and replug, sleep and wake, and resolution changes from System Settings.
+
+## Not finished
+
+- **Slow USB paths.** Some USB-C converters and docks cannot carry uncompressed video and nothing tells you. See
+  [Known limitations](#known-limitations) and issue #22.
+- **USB 2.0** has one short stall just after start-up (#19), and has had less testing than USB 3.
+- **Compressed 24-bit on USB 3** (hidden setting) can stall: the chip stops taking data until the stream is restarted. The
+  app restarts it within about 100 ms (#5, #18).
+- **A macOS prompt** about files on a removable volume appears at start-up, from the adapter's installer drive (#21).
+- **Updates are easy to miss:** a new release only changes the menu text (#20).
+- Not supported: DDC/CI input switching (#2), other FL2000 variants, multiple adapters.
 
 ## Updates
 
@@ -45,7 +49,7 @@ signature, then quits, replaces the app, clears the old Screen Recording entry (
 reopens it. You allow Screen Recording once more afterwards. If the app is not in a writable folder it just opens the
 release page.
 
-## Build and install
+## Build from source
 
 ```sh
 brew install libusb
@@ -104,7 +108,8 @@ settings are in the section above.
 4. Keeps two to six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a
    visible flicker. The queue is **adaptive**: it deepens at once after a late frame and relaxes after 90 quiet seconds.
    Every late frame is logged with whether the queue was full (bus-side) or had run dry (our side).
-5. Watches for stalls (the stream occasionally stops with no USB error) and restarts it in about half a second.
+5. Watches for stalls (the stream occasionally stops with no USB error) and restarts it, in about half a second for
+   uncompressed formats and about 100 ms for compressed ones.
 6. Listens on the chip's interrupt endpoint and logs what it reports.
 
 ### The adapter on Windows
@@ -119,8 +124,9 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Mac: MacBook Pro 13" M1 (MacBookPro17,1), macOS 27.0.1.
 - Dell U2424H (1080p) on HDMI, at 24-bit raw with adaptive buffering: video, window dragging, moving windows between
   screens, and resolution switching, checked by eye. Night Shift and colour match with an identical monitor also checked.
-  The occasional brief flicker described above is still there.
+  An occasional brief flicker can still happen.
 - A TV over HDMI: picture, and HDMI audio (HZD100) with a clean 1 kHz tone and music.
+- 0.4.6 with the two-frame queue: about 35 minutes on USB 3 with no stalls. Not yet tested with that queue on USB 2.0.
 - Long runs of 0.4.2 and 0.4.3 on the Dell with raw 24-bit: the app's 5-minute summaries reported no stalls.
 - Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. After a deep sleep the extra display can take
   longer to come back, and it appears only after you unlock.
@@ -165,20 +171,16 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - A monitor that mirrors from another monitor's DisplayPort-out will keep showing that input; select the HDMI input
   on the monitor or unplug the daisy-chain cable.
 - The program writes adapter registers. It never writes the EEPROM or touches HDCP. It reads the EDID over the chip's DDC
-  command. Still: alpha, no warranty.
+  command. There is no warranty.
 
 ## Planned
 
-- **DDC/CI input switching**, so the app can tell a daisy-chained monitor to show its HDMI input. Blocked: no way found
-  yet to do it through this adapter (see issue #2).
-- **Automatic fallback** on paths too slow for uncompressed video (issue #22).
-- **USB 2.0:** longer live tests on a USB 2.0 cable or hub, and the GPU encoder (below).
-- **Compressed stalls on USB 3:** not planned. The adapter's USB 3 handshake can lock up while compressed data is streamed (see issues #5 and #18). Compression ships on USB 2.0 only, with the fast stall watchdog.
-- **GPU encoding** for the compressed formats, for USB 2.0.
-- **Updates:** an end-to-end test of Install Update, with the next release as the test.
-- Work out what the chip's interrupt reports mean, and use them to react (for example step down to 16-bit when the
-  link keeps starving the chip).
-- Idle optimisation; other FL2000 variants and multiple adapters.
+- Fall back automatically on paths too slow for uncompressed video (#22).
+- Fix the start-up stall on USB 2.0 (#19) and the removable-volume prompt (#21).
+- Standard update notifications (#20).
+- GPU encoding for the compressed formats (#6).
+- Work out what the chip's interrupt reports mean (#10).
+- DDC/CI input switching (#2): blocked, no way found yet through this adapter.
 
 ## Credits and licence
 
@@ -187,6 +189,6 @@ Thanks to [Fresco Logic's FL2000 repository](https://github.com/FrescoLogic/FL20
 driver for this adapter, and to [klogg/fl2000_drm](https://github.com/klogg/fl2000_drm) (GPL-2.0), another open-source driver
 for it. Neither is affiliated with this project.
 
-The app bundle you build includes a copy of [libusb](https://libusb.info) (LGPL-2.1).
+The app bundle includes a copy of [libusb](https://libusb.info) (LGPL-2.1). Both licence texts are inside the app.
 
 Not affiliated with Fresco Logic, ITE or Apple. All trademarks belong to their owners.
