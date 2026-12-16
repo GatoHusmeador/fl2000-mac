@@ -383,6 +383,15 @@ int main(int argc, char **argv) {
         app.activationPolicy = NSApplicationActivationPolicyAccessory;   // menu bar only, no Dock icon
         Delegate *d = [[Delegate alloc] init];
         app.delegate = d;
+        // `kill`, logout scripts and Ctrl-C end the app the same way Quit does, so the stream is shut down cleanly.
+        static dispatch_source_t quitSignals[3];
+        const int sigs[3] = { SIGTERM, SIGINT, SIGHUP };
+        for (int i = 0; i < 3; i++) {
+            signal(sigs[i], SIG_IGN);
+            quitSignals[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, sigs[i], 0, dispatch_get_main_queue());
+            dispatch_source_set_event_handler(quitSignals[i], ^{ [NSApp terminate:nil]; });
+            dispatch_resume(quitSignals[i]);
+        }
         [app run];
     }
     return 0;
