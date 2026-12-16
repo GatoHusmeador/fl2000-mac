@@ -1,4 +1,4 @@
-# fl2000-mac (beta)
+# fl2000-mac
 
 A user-space macOS driver and menu-bar app for **Fresco Logic FL2000** USB 3.0 → HDMI adapters (`1d5c:2000`,
 ITE IT66121 HDMI transmitter), written because the vendor's Mac driver is Intel-only kexts and does not run on
@@ -8,7 +8,7 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Status: beta (0.4.5).** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
+> **Current release: 0.4.6.** Proven on one adapter and one Mac and used daily. Most of the earlier flicker was traced to
 > our USB library's thread being scheduled late and is fixed in 0.4.1 (see [Still being worked on](#still-being-worked-on)).
 > Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
@@ -101,7 +101,7 @@ settings are in the section above.
    formats (24-bit, 16-bit dithered) are packed, dithered, tinted and byte-swapped by a **Metal compute shader** reading
    the captured surface without a copy (output is byte-identical to the CPU path, about half the CPU use). The compressed
    formats use NEON on the CPU.
-4. Keeps four to six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a
+4. Keeps two to six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a
    visible flicker. The queue is **adaptive**: it deepens at once after a late frame and relaxes after 90 quiet seconds.
    Every late frame is logged with whether the queue was full (bus-side) or had run dry (our side).
 5. Watches for stalls (the stream occasionally stops with no USB error) and restarts it in about half a second.
@@ -134,7 +134,9 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Rearranging displays causes a brief flash (macOS redraws everything at once).
 - The frame is resent 60 times a second even when nothing changes. CPU use is about 0 to 4% on a still screen and up to
   roughly 20% of one core while the picture is changing.
-- The deep queue adds roughly 30 ms of delay compared with the short queue.
+- Each queued frame adds about 17 ms of delay. The queue starts at two frames and grows only when frames are late.
+- Some USB-C converters and docks connect at 5 Gbps but cannot carry uncompressed 1080p60 (about 373 MB/s), which shows as
+  stutter. Try another port or path (see issue #22).
 
 **Picture**
 - The compressed formats are lossy or limited (15-bit, or 8-8-7 bits for compressed 24-bit) and can show banding.
@@ -147,7 +149,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
   It is on by default; the menu item "HDMI audio" turns it off (plain DVI signalling, no audio). A monitor without
   speakers simply ignores the audio. Tested with one TV (clean 1 kHz tone and music); other monitors, other sample rates
   and a DVI-only display on an HDMI-to-DVI cable are untested. Only 48 kHz stereo is configured.
-- Night Shift colour is an approximation (black-body curve scaled by its strength); f.lux uses the gamma table it sets.
+- Night Shift uses the colour macOS applies to the other screens (read through a private interface, with a
+  temperature-based approximation as the fallback); f.lux uses the gamma table it sets.
 
 **Hardware and software**
 - Only FL2000 + IT66121 is supported; the program stops if the bridge ID is different. VGA dongles, other bridges,
@@ -168,7 +171,7 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 - **DDC/CI input switching**, so the app can tell a daisy-chained monitor to show its HDMI input. Blocked: no way found
   yet to do it through this adapter (see issue #2).
-- **Less mouse lag:** start with a shorter frame queue (issue #17).
+- **Automatic fallback** on paths too slow for uncompressed video (issue #22).
 - **USB 2.0:** longer live tests on a USB 2.0 cable or hub, and the GPU encoder (below).
 - **Compressed stalls on USB 3:** not planned. The adapter's USB 3 handshake can lock up while compressed data is streamed (see issues #5 and #18). Compression ships on USB 2.0 only, with the fast stall watchdog.
 - **GPU encoding** for the compressed formats, for USB 2.0.
