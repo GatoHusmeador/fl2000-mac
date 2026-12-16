@@ -398,12 +398,14 @@ static void set_pll(const struct pll *p) {
 static unsigned W, H, frame_bytes, bpp = 2;
 static int compressed = 1, comp24 = 0;
 // Buffering: 0 = short queue, 1 = deep queue, 2 = adaptive (starts at level 1, deepens on late frames, relaxes when calm).
-// "level" 0..2 means 4..6 transfer slots in flight and a capture queue of 3..5. All 6 slots are always allocated.
+// "level" 0..4 means 2..6 transfer slots in flight (adaptive starts at 2, short = 4, deep = 6). All slots are always allocated.
+static unsigned frames_for_level(int n) { return 2 + (unsigned)n; }
+static int capture_depth_for_level(int n) { return n + 1 < 3 ? 3 : n + 1; }   // capture queue: one less than the frames in flight, at least 3
 static volatile uint64_t enc_ns, enc_n, enc_max;           // time spent converting/encoding frames
 void fl_encode_stats(double *avg_ms, double *max_ms, unsigned long *frames) {
     uint64_t n = enc_n; if (avg_ms) *avg_ms = n ? enc_ns / 1e6 / n : 0; if (max_ms) *max_ms = enc_max / 1e6; if (frames) *frames = n; enc_ns = enc_n = enc_max = 0;
 }
-static int nslots = 6, buf_mode = 1, buf_level = 2;
+static int nslots = 6, buf_mode = 1, buf_level = 4;
 static volatile int active_slots = 6;
 static volatile unsigned long late_events;
 struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long cap; uint64_t at; unsigned long seq; };
@@ -1112,7 +1114,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
     fastwd_ms = compressed ? 60 : 0;   // stall watchdog: restart after 60 ms without a frame (compressed modes only) t_last_done = 0; fw_restart_at = 0; fw_armed_at = frames_done + 120;
-    nslots = SLOTS; buf_level = buf_mode == 2 ? 1 : buf_mode ? 2 : 0; active_slots = depth_fixed ? depth_fixed : 4 + buf_level; late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
+    nslots = SLOTS; buf_level = buf_mode == 2 ? 0 : buf_mode ? 4 : 2; active_slots = depth_fixed ? depth_fixed : (int)frames_for_level(buf_level); late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     size_high = usb2 ? 560000u : 2000000u; size_low = usb2 ? 448000u : 900000u;   // a USB 2 link carries about 576 KB per frame at 60 Hz
     row_cap = usb2 ? 520000u : 0;
     if (depth_fixed) printf("fixed queue depth: %d frames in flight\n", depth_fixed);
@@ -1319,7 +1321,7 @@ retry_virtual_display:;
     SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = W; cfg.height = H; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
-    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = 3 + buf_level; cfg.showsCursor = YES; scfg = cfg;
+    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = capture_depth_for_level(buf_level); cfg.showsCursor = YES; scfg = cfg;
     cap = [[Cap alloc] init];
     stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
     NSError *e2 = nil;
@@ -1349,6 +1351,28 @@ static int tk_stalled = 0, tk_attempts = 0;
 // Night Shift is not applied through the gamma tables, so ask CoreBrightness. Returns per-channel gains (1 = no tint).
 typedef struct { int hour, minute; } NSTime;
 typedef struct { char active, enabled, sunSchedulePermitted; int mode; NSTime from, to; unsigned long long disableFlags; char available; } NSStatus;
+// The colour matrix macOS itself applies to the real screens (linear light). Its row sums are what white
+// becomes. 0 if this macOS does not offer it, and the caller then works the tint out from the temperature.
+static int color_ramp_gains(float g[3]) {
+    static id sys; static int tried;
+    if (!tried) {
+        tried = 1;
+        Class c = NSClassFromString(@"BrightnessSystemClient");
+        if (c) sys = [[c alloc] init];
+    }
+    if (![sys respondsToSelector:NSSelectorFromString(@"copyPropertyForKey:")]) return 0;
+    id ramp = CFBridgingRelease(((CFTypeRef (*)(id, SEL, id))objc_msgSend)(sys, NSSelectorFromString(@"copyPropertyForKey:"), @"ColorRamp"));
+    id m = [ramp isKindOfClass:NSDictionary.class] ? [(NSDictionary *)ramp objectForKey:@"ColorRampTarget"] : nil;
+    if (![m isKindOfClass:NSArray.class] || [(NSArray *)m count] != 9) return 0;
+    for (int k = 0; k < 3; k++) {
+        float v = 0;
+        for (int j = 0; j < 3; j++) v += [[(NSArray *)m objectAtIndex:k * 3 + j] floatValue];
+        if (!(v > 0.05f && v < 1.5f)) return 0;
+        v = fminf(1.f, v);
+        g[k] = v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1 / 2.4f) - 0.055f;   // to sRGB, as the pixels are
+    }
+    return 1;
+}
 static void night_shift_gains(float g[3]) {
     static id client; static int tried;
     g[0] = g[1] = g[2] = 1;
@@ -1361,14 +1385,13 @@ static void night_shift_gains(float g[3]) {
     if (!client) return;
     NSStatus st; memset(&st, 0, sizeof st);
     if (!((BOOL (*)(id, SEL, NSStatus *))objc_msgSend)(client, NSSelectorFromString(@"getBlueLightStatus:"), &st) || !st.enabled || !st.active) return;
-    float strength = 1, cct = 2700;
-    ((BOOL (*)(id, SEL, float *))objc_msgSend)(client, NSSelectorFromString(@"getStrength:"), &strength);
+    if (color_ramp_gains(g)) return;
+    float cct = 2700;                                           // already follows the strength slider
     ((BOOL (*)(id, SEL, float *))objc_msgSend)(client, NSSelectorFromString(@"getCCT:"), &cct);
     if (cct < 1000 || cct > 6500) return;
     float t = cct / 100.f;                                      // black-body approximation, relative to a 6500 K white
     float r = 1.0f, gg = fminf(1.f, fmaxf(0.f, (99.4708f * logf(t) - 161.1196f) / 255.f)), bb = t >= 66 ? 1.f : fminf(1.f, fmaxf(0.f, (138.5177f * logf(t - 10) - 305.0448f) / 255.f));
-    strength = fminf(1.f, fmaxf(0.f, strength));
-    g[0] = 1 + strength * (r - 1); g[1] = 1 + strength * (gg - 1); g[2] = 1 + strength * (bb - 1);
+    g[0] = r; g[1] = gg; g[2] = bb;
 }
 
 // The tint comes from f.lux style gamma tables on the virtual display and from Night Shift. A tint that
@@ -1391,8 +1414,8 @@ static void update_tint(void) {
 
 // Adaptive buffering: a late frame is a visible flash, so deepen the queue at once and relax after 90 quiet seconds.
 static void set_level(int n) {
-    buf_level = n; active_slots = 4 + n;
-    scfg.queueDepth = 3 + n;
+    buf_level = n; active_slots = (int)frames_for_level(n);
+    scfg.queueDepth = capture_depth_for_level(n);
     [stream updateConfiguration:scfg completionHandler:^(NSError *e) { if (e) printf("could not change the capture queue: %s\n", e.localizedDescription.UTF8String); }];
 }
 static void report_late(void) {              // runs on the engine thread: printing from the USB thread could delay it
@@ -1464,9 +1487,9 @@ static void adapt_buffering(void) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (late_events != adapt_seen) {
         adapt_seen = late_events; adapt_calm = now;
-        if (buf_mode == 2 && !depth_fixed && buf_level < 2) { set_level(buf_level + 1); printf("late frame: buffering deepened to %d frames\n", 4 + buf_level); fflush(stdout); }
+        if (buf_mode == 2 && !depth_fixed && buf_level < 4) { set_level(buf_level + 1); printf("late frame: buffering deepened to %u frames\n", frames_for_level(buf_level)); fflush(stdout); }
     } else if (buf_mode == 2 && !depth_fixed && buf_level > 0 && now - adapt_calm > 90000000000ull) {
-        adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %d frames\n", 4 + buf_level); fflush(stdout);
+        adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %u frames\n", frames_for_level(buf_level)); fflush(stdout);
     }
     for (int i = 0; i < active_slots; i++)                          // wake any spare slot that is now needed
         if (slots[i].parked && running && !paused) { slots[i].parked = 0; submit_pair(&slots[i]); }

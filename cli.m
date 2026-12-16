@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
         int secs = argc > 1 ? atoi(argv[1]) : 3600;
         const char *mode = argc > 2 ? argv[2] : "1080p";
         fl_set_verbose(0);
-        signal(SIGINT, on_sigint);
+        signal(SIGINT, on_sigint); signal(SIGTERM, on_sigint); signal(SIGHUP, on_sigint);   // shut the stream down cleanly
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             char err[256] = "";
             fl_set_buffering(2);      // adaptive, as the app
