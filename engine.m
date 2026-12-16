@@ -644,13 +644,15 @@ static void *events(void *arg) {
     return NULL;
 }
 static void restart_stream(void);
-static unsigned long fw_armed_at = 120;   // fast watchdog fires only after this many frames (2 s at start, 0.5 s after a restart)
-static unsigned fastwd_ms = 0; static pthread_mutex_t wd_mu = PTHREAD_MUTEX_INITIALIZER;
-static void *fast_watchdog(void *arg) {        // FL_FASTWD=ms: restart as soon as no frame has completed for that long
+#define FASTWD_MIN_MS 60
+static volatile unsigned long fw_armed_at = ~0ul;   // fast watchdog fires only after this many frames
+static unsigned fastwd_ms = FASTWD_MIN_MS; static pthread_mutex_t wd_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t wd_thread; static int st_watchdog;
+static void *fast_watchdog(void *arg) {        // restart as soon as no frame has completed for fastwd_ms
     (void)arg;
     while (running) {
         usleep(5000);
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = t_last_done;
+        uint64_t last = t_last_done, now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (paused || !last || inflight <= 0 || frames_done < fw_armed_at || now - last < (uint64_t)fastwd_ms * 1000000) continue;
         if (pthread_mutex_trylock(&wd_mu)) continue;
         if (t_last_done == last && !paused && running) {
@@ -1071,6 +1073,7 @@ void fl_stop(void) {
         stream = nil; cap = nil; st_stream = 0;
     }
     running = 0;
+    if (st_watchdog) { pthread_join(wd_thread, NULL); st_watchdog = 0; }
     if (st_slots) {
         paused = 1;
         if (io_on) [io_pipe abortWithOption:IOUSBHostAbortOptionSynchronous error:nil];
@@ -1113,7 +1116,9 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     memset(users, 0, sizeof users); memset(buf_t, 0, sizeof buf_t); memset(buf_sent, 0, sizeof buf_sent);
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
-    fastwd_ms = compressed ? 60 : 0;   // stall watchdog: restart after 60 ms without a frame (compressed modes only) t_last_done = 0; fw_restart_at = 0; fw_armed_at = frames_done + 120;
+    fastwd_ms = FASTWD_MIN_MS;                        // raised below for slow refresh rates
+    t_last_done = 0; fw_restart_at = 0;
+    fw_armed_at = ~0ul;                               // armed once set-up is finished
     nslots = SLOTS; buf_level = buf_mode == 2 ? 0 : buf_mode ? 4 : 2; active_slots = depth_fixed ? depth_fixed : (int)frames_for_level(buf_level); late_events = 0; settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000000ull; tint_on = 0;
     size_high = usb2 ? 560000u : 2000000u; size_low = usb2 ? 448000u : 900000u;   // a USB 2 link carries about 576 KB per frame at 60 Hz
     row_cap = usb2 ? 520000u : 0;
@@ -1162,6 +1167,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, "720p")) m = modes[i];
     }
     cur_mode = m.name; cur_hz = mode_hz(&m);
+    if (cur_hz && 3000 / cur_hz > fastwd_ms) fastwd_ms = 3000 / cur_hz;     // never less than three frame periods
     W = m.hd; H = m.vd; frame_bytes = ((W * H * bpp) + 7) & ~7u;
 
     struct pll modepll;
@@ -1217,7 +1223,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     chip_events_start();
     raise_libusb_thread();
     if (pthread_create(&events_thread, NULL, events, NULL)) FAIL("cannot start the USB thread");
-    if (fastwd_ms) { pthread_t wt; if (pthread_create(&wt, NULL, fast_watchdog, NULL)) FAIL("cannot start the fast watchdog"); pthread_detach(wt); printf("fast watchdog: restart after %u ms without a frame\n", fastwd_ms); }
+    if (pthread_create(&wd_thread, NULL, fast_watchdog, NULL)) FAIL("cannot start the fast watchdog");
+    st_watchdog = 1; printf("fast watchdog: restart after %u ms without a frame\n", fastwd_ms);
     st_thread = 1;
     for (int i = 0; i < nslots; i++) {
         slots[i].parked = i >= active_slots;
@@ -1338,6 +1345,7 @@ retry_virtual_display:;
     st_stream = 1;
     settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 8000000000ull;
     adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0;
+    fw_armed_at = frames_done;                       // set-up is done: a stream that is already stuck restarts at once
     printf("virtual display %u is live\n", vid); fflush(stdout);
     return 0;
 }
