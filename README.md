@@ -29,8 +29,8 @@ No kext or DriverKit extension, no reduced security needed.
 - HDMI audio, Night Shift and f.lux tints, the monitor's own name and colour from its EDID.
 - Unplug and replug, sleep and wake, and resolution changes from System Settings.
 - **Weak USB 3 links:** if 1080p60 cannot be carried, the app steps down and macOS keeps its 1080p desktop. You choose
-  how (menu, "When the connection is weak"): **Smooth picture** (720p, full color; the default), **Sharp picture**
-  (1080p, full color, at 30 Hz, or up to 40/50 Hz if your screen shows them) or **Sharp and smooth** (1080p60 in 16-bit
+  how (menu, "When the connection is weak"): **Sharp picture** (1080p, full color, at 30 Hz, or up to 40/50 Hz if your
+  screen shows them; the default), **Smooth picture** (720p, full color) or **Sharp and smooth** (1080p60 in 16-bit
   color). It is checked at start-up and while running, and only steps down; replugging checks again. The screen blinks
   when it switches while running.
 

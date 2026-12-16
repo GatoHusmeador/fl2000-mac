@@ -495,7 +495,7 @@ static const struct out { const char *mode; int set; unsigned bytes_per_pixel, h
 static struct mode out_mode[NOUT]; static struct pll out_pll[NOUT]; static int out_ok[NOUT];
 static volatile int cur_out = OUT_FULL;
 static volatile unsigned out_hz = 60;                       // refresh rate of the signal sent to the monitor
-static int weak_give_up = FL_GIVE_UP_SHARPNESS, weak_40, weak_50;
+static int weak_give_up = FL_GIVE_UP_SPEED, weak_40, weak_50;
 static unsigned desk_w, desk_h;                             // the size of the display macOS sees
 static int fb_possible;
 static uint8_t *set_bufs[NSET][NBUF]; static NSMutableData *set_io[NSET][NBUF];   // the sets not in use

@@ -100,7 +100,7 @@ static NSArray *kModes, *kColourTitles;
     [m addItem:self.audioItem];
     NSMenuItem *weak = [[NSMenuItem alloc] initWithTitle:@"When the connection is weak" action:nil keyEquivalent:@""];
     self.weakMenu = [[NSMenu alloc] init];
-    NSArray *give = @[@"Smooth picture (720p, full color)", @"Sharp picture (1080p, full color, lower refresh rate)",
+    NSArray *give = @[@"Sharp picture (1080p, full color, lower refresh rate)", @"Smooth picture (720p, full color)",
                       @"Sharp and smooth (1080p60, 16-bit color)"];         // in the order of enum fl_weak
     for (NSUInteger i = 0; i < give.count; i++) {
         NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:give[i] action:@selector(pickWeak:) keyEquivalent:@""];
