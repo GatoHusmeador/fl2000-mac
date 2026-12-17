@@ -357,20 +357,25 @@ static void failAlert(NSString *what, NSString *why) {
         self.state = StSleeping; [self refreshUI];
     });
 }
+// After a long sleep macOS can report the wake a minute after the user has unlocked, so either one ends the pause.
+// Only the first counts: a late wake report must not disturb a stream that is already up. (All on self.q.)
+- (void)endSleep:(const char *)why delay:(int)ticks {
+    if (!self.sleeping) return;
+    printf("%s %s: looking for the adapter\n", NSDate.date.description.UTF8String, why);
+    self.sleeping = NO;
+    self.state = [self enabled] ? StWaiting : StDisabled;
+    self.holdoff = ticks;
+    [self refreshUI];
+}
 - (void)didWake:(NSNotification *)n {
-    dispatch_async(self.q, ^{
-        printf("%s wake: looking for the adapter\n", NSDate.date.description.UTF8String);
-        self.sleeping = NO;
-        self.state = [self enabled] ? StWaiting : StDisabled;
-        self.holdoff = 12;       // 3 s for USB to come back
-        [self refreshUI];
-    });
+    dispatch_async(self.q, ^{ [self endSleep:"wake" delay:12]; });        // 3 s for USB to come back
 }
 
 - (void)screenUnlocked:(NSNotification *)n {
     dispatch_async(self.q, ^{
         printf("%s unlock\n", NSDate.date.description.UTF8String);
-        if (self.state != StRunning || self.sleeping) return;
+        if (self.sleeping) { [self endSleep:"unlocked before macOS reported the wake" delay:4]; return; }
+        if (self.state != StRunning) return;
         printf("screen unlocked: restarting the stream\n");
         fl_stop();
         self.state = StWaiting; self.holdoff = 1;
