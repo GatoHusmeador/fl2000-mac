@@ -988,7 +988,7 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
 
 // ---------------- GPU conversion and compression (Metal) ----------------
 // Reads the captured IOSurface as a texture (no copy) and writes the wire format straight into the buffer USB sends from.
-// Compressed 24-bit is made the same way as encode24(), in four steps: every piece of a row (RLE_PIECE pixels) is
+// Compressed 24-bit (and 15-bit, below) is made the same way as encode24(), in four steps: every piece of a row (RLE_PIECE pixels) is
 // run-length coded on its own, the piece sizes are added up, the pieces are packed one after another, and the stream is
 // padded and its dwords swapped. A run never crosses a piece, which costs well under 1% in size.
 static NSString *gpu_src = @
@@ -1009,7 +1009,7 @@ static NSString *gpu_src = @
 "  for(uint i=0;i<4;i++){ uint3 v=px(t,uint2(x+i,y),c); uint n=bm[(y&3)*4+((x+i)&3)]; uint r=min(v.x+n/2,255u), g=min(v.y+n/4,255u), bb=min(v.z+n/2,255u);\n"
 "    u[i]=((r&0xf8)<<8)|((g&0xfc)<<3)|(bb>>3); }\n"
 "  uint base=gid*4; o[base]=u[2];o[base+1]=u[3];o[base+2]=u[0];o[base+3]=u[1]; }\n"
-"struct R { uint w, h, S, per_row, nseg, M; };\n"
+"struct R { uint w, h, S, per_row, nseg, M, unit, cap, share; };\n"
 "inline uint emitu(device uchar* o, uint n, uint p, uint len){\n"
 "  o[n*3]=p&0xff; o[n*3+1]=(p>>8)&0xff; o[n*3+2]=((p>>17)&0x7f)|0x80; n++; len--;\n"
 "  if(len){ o[n*3]=len&0xff; o[n*3+1]=(len>>8)&0xff; o[n*3+2]=(len>>16)&0x7f; n++; }\n"
@@ -1037,23 +1037,67 @@ static NSString *gpu_src = @
 "  if(tid==1023) total[0]=part[1023]; }\n"
 // 3: pack the pieces
 "kernel void rle3(device const uchar* scr[[buffer(0)]], device const uint* cnt[[buffer(1)]], device const uint* off[[buffer(2)]], device uchar* out[[buffer(3)]], constant R& r[[buffer(4)]], uint g[[thread_position_in_grid]]){\n"
-"  if(g>=r.nseg) return; device const uchar* s=scr+(ulong)g*r.S*3; device uchar* d=out+(ulong)off[g]*3; uint n=cnt[g]*3; for(uint i=0;i<n;i++) d[i]=s[i]; }\n"
+"  if(g>=r.nseg) return; device const uchar* s=scr+(ulong)g*r.S*r.unit; device uchar* d=out+(ulong)off[g]*r.unit; uint n=cnt[g]*r.unit; for(uint i=0;i<n;i++) d[i]=s[i]; }\n"
 // 4: pad to 8 bytes with 0x80 and swap the two dwords of every 8-byte word
-"kernel void rle4(device uchar* out[[buffer(0)]], device const uint* total[[buffer(1)]], uint g[[thread_position_in_grid]]){\n"
-"  uint bytes=total[0]*3, words=(bytes+7)/8; if(g>=words) return; uchar b[8]; for(uint i=0;i<8;i++){ uint k=g*8+i; b[i]=k<bytes?out[k]:0x80; }\n"
-"  for(uint i=0;i<4;i++){ out[g*8+i]=b[4+i]; out[g*8+4+i]=b[i]; } }\n";
+"kernel void rle4(device uchar* out[[buffer(0)]], device const uint* total[[buffer(1)]], constant R& r[[buffer(2)]], uint g[[thread_position_in_grid]]){\n"
+"  uint bytes=total[0]*r.unit, words=(bytes+7)/8; if(g>=words) return; uchar b[8]; for(uint i=0;i<8;i++){ uint k=g*8+i; b[i]=k<bytes?out[k]:0x80; }\n"
+"  for(uint i=0;i<4;i++){ out[g*8+i]=b[4+i]; out[g*8+4+i]=b[i]; } }\n"
+// Compressed 15-bit (USB 2.0) has a byte budget per frame. Row by row the CPU encoder redoes a row with less horizontal
+// detail (blocks of 4, 8 or 16 pixels) while it exceeds its share plus what earlier rows saved. The GPU does the same
+// in three steps: every row is sized at all four detail levels in parallel, one thread then walks the rows in order and
+// picks each row's level, and the rows are coded at those levels and packed like the 24-bit format. Rows are pieces here.
+"constant uint rn[4]={0,4,2,6};\n"
+"inline uint p555(texture2d<float,access::read> t, uint x, uint y, constant P& c){\n"
+"  uint3 v=px(t,uint2(x,y),c); if(c.mask) v=min(v+rn[y&3],uint3(255)); return ((v.x>>3)<<10)|((v.y>>3)<<5)|(v.z>>3); }\n"
+"inline uint avgn(thread uint* a, uint n){ uint r=0,g=0,b=0; for(uint i=0;i<n;i++){ r+=a[i]>>10; g+=(a[i]>>5)&31; b+=a[i]&31; } return ((r/n)<<10)|((g/n)<<5)|(b/n); }\n"
+// the block value the CPU's block_row() leaves after blocks of 4, then 8, then 16 (each averages the previous result)
+"inline uint blockv(texture2d<float,access::read> t, uint x0, uint y, uint b, constant P& c){\n"
+"  uint a[16]; for(uint i=0;i<b;i++) a[i]=p555(t,x0+i,y,c);\n"
+"  uint m[4]; for(uint i=0;i<b/4;i++) m[i]=avgn(a+i*4,4);\n"
+"  if(b==4) return m[0];\n"
+"  uint q[2]; for(uint i=0;i<b/8;i++) q[i]=avgn(m+i*2,2);\n"
+"  if(b==8) return q[0];\n"
+"  return avgn(q,2); }\n"
+"inline uint emit15(device uchar* o, uint n, uint p, uint len){\n"
+"  uint v=p|0x8000; o[n*2]=v&0xff; o[n*2+1]=v>>8; n++; len--;\n"
+"  if(len){ o[n*2]=len&0xff; o[n*2+1]=len>>8; n++; }\n"
+"  return n; }\n"
+// codes one row at block size b (0 = none); o == null only counts
+"inline uint row15(texture2d<float,access::read> t, uint y, uint b, constant P& c, constant R& r, device uchar* o, bool last){\n"
+"  uint n=0, first=0, prev=0, run=0; bool w=o!=nullptr; device uchar* d=o;\n"
+"  for(uint x=0;x<r.w;){\n"
+"    uint step=b?b:1, pv=b?blockv(t,x,y,b,c):p555(t,x,y,c);\n"
+"    for(uint k=0;k<step;k++){\n"
+"      if(run && !((pv^first)&r.M) && !(pv!=first && pv==prev)){ prev=pv; run++; continue; }\n"
+"      if(run){ if(w) n=emit15(d,n,first,run); else n+=run>1?2:1; }\n"
+"      first=pv; run=1; prev=pv; }\n"
+"    x+=step; }\n"
+"  if(last && run>=2){ if(w){ n=emit15(d,n,first,run-1); n=emit15(d,n,first,1); } else n+=(run>2?2:1)+1; }\n"
+"  else { if(w) n=emit15(d,n,first,run); else n+=run>1?2:1; }\n"
+"  return n; }\n"
+"kernel void rle15size(texture2d<float,access::read> t[[texture(0)]], device uint* sizes[[buffer(0)]], constant P& c[[buffer(1)]], constant R& r[[buffer(2)]], uint g[[thread_position_in_grid]]){\n"
+"  if(g>=r.h*4) return; uint l=g&3; sizes[g]=row15(t,g>>2,l?(2u<<l):0u,c,r,nullptr,false); }\n"
+"kernel void rle15level(device const uint* sizes[[buffer(0)]], device uint* lvl[[buffer(1)]], constant R& r[[buffer(2)]], uint g[[thread_position_in_grid]]){\n"
+"  if(g!=0) return; int credit=int(r.cap/4);\n"
+"  for(uint y=0;y<r.h;y++){ uint l=0; int sz=int(sizes[y*4]);\n"
+"    if(r.cap){ while(l<3 && sz*2>credit){ l++; sz=int(sizes[y*4+l]); } credit+=int(r.share)-sz*2; if(credit>int(r.cap/4)) credit=int(r.cap/4); }\n"
+"    lvl[y]=l; } }\n"
+"kernel void rle15enc(texture2d<float,access::read> t[[texture(0)]], device uchar* scr[[buffer(0)]], device uint* cnt[[buffer(1)]], device const uint* lvl[[buffer(2)]], constant P& c[[buffer(3)]], constant R& r[[buffer(4)]], uint g[[thread_position_in_grid]]){\n"
+"  if(g>=r.h) return; uint l=lvl[g]; cnt[g]=row15(t,g,l?(2u<<l):0u,c,r,scr+(ulong)g*r.S*2,g==r.h-1); }\n";
 #define RLE_PIECE 1024
+#define RLE15_ROW 2048          // a whole row is one piece in the 15-bit format (the budget works row by row)
 void fl_set_gpu(int on) { gpu_wanted = on; }
 static id<MTLBuffer> set_gbuf[NSET][NBUF];
-static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565, grle[4];
-static id<MTLBuffer> g_scr, g_cnt, g_off, g_tot;       // compressed 24-bit: piece output, piece sizes, piece offsets, total
+static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565, grle[4], grle15[3];
+static id<MTLBuffer> g_scr, g_cnt, g_off, g_tot, g_sizes, g_lvl;       // compressed 24-bit: piece output, piece sizes, piece offsets, total
 static CVMetalTextureCacheRef gtc; static id<MTLBuffer> gbuf[NBUF];
 static void gpu_teardown(void) {
     for (int i = 0; i < NBUF; i++) { gbuf[i] = nil; for (int k = 0; k < NSET; k++) set_gbuf[k][i] = nil; }
     if (gtc) { CFRelease(gtc); gtc = NULL; }
     gq = nil; gp24 = gp565 = nil; gdev = nil; gpu_on = 0;
     for (int k = 0; k < 4; k++) grle[k] = nil;
-    g_scr = g_cnt = g_off = g_tot = nil;
+    for (int k = 0; k < 3; k++) grle15[k] = nil;
+    g_scr = g_cnt = g_off = g_tot = g_sizes = g_lvl = nil;
 }
 static int gpu_setup(void) {
     gdev = MTLCreateSystemDefaultDevice(); if (!gdev) return 0;
@@ -1066,14 +1110,22 @@ static int gpu_setup(void) {
         grle[k] = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:[NSString stringWithFormat:@"rle%d", k + 1]] error:&e];
         if (!grle[k]) return 0;
     }
+    static const char *n15[3] = {"rle15size", "rle15level", "rle15enc"};
+    for (int k = 0; k < 3; k++) {
+        grle15[k] = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:[NSString stringWithUTF8String:n15[k]]] error:&e];
+        if (!grle15[k]) return 0;
+    }
     if (grle[1].maxTotalThreadsPerThreadgroup < 1024) return 0;
     unsigned pieces = ((W + RLE_PIECE - 1) / RLE_PIECE) * H;           // sizes only step down while streaming
-    g_scr = [gdev newBufferWithLength:(size_t)pieces * RLE_PIECE * 3 options:MTLResourceStorageModeShared];
+    size_t scr = (size_t)pieces * RLE_PIECE * 3, scr15 = (size_t)H * RLE15_ROW * 2;
+    g_scr = [gdev newBufferWithLength:scr > scr15 ? scr : scr15 options:MTLResourceStorageModeShared];
+    g_sizes = [gdev newBufferWithLength:(size_t)H * 16 options:MTLResourceStorageModeShared];
+    g_lvl = [gdev newBufferWithLength:(size_t)H * 4 options:MTLResourceStorageModeShared];
     g_cnt = [gdev newBufferWithLength:pieces * 4 options:MTLResourceStorageModeShared];
     g_off = [gdev newBufferWithLength:pieces * 4 options:MTLResourceStorageModeShared];
     g_tot = [gdev newBufferWithLength:16 options:MTLResourceStorageModeShared];
     gq = [gdev newCommandQueue];
-    if (!g_scr || !g_cnt || !g_off || !g_tot || !gp24 || !gp565 || !gq || CVMetalTextureCacheCreate(NULL, NULL, gdev, NULL, &gtc)) return 0;
+    if (!g_scr || !g_sizes || !g_lvl || !g_cnt || !g_off || !g_tot || !gp24 || !gp565 || !gq || CVMetalTextureCacheCreate(NULL, NULL, gdev, NULL, &gtc)) return 0;
     size_t len = ((io_on ? (size_t)frame_bytes : (size_t)W * H * 3 + 16) + 16383) & ~(size_t)16383;
     for (int i = 0; i < NBUF; i++) {
         gbuf[i] = [gdev newBufferWithBytesNoCopy:bufs[i] length:len options:MTLResourceStorageModeShared deallocator:nil];
@@ -1108,7 +1160,7 @@ static unsigned gpu_encode24(CVPixelBufferRef pb, int idx) {
         struct { uint32_t w, h, pad0, pad1; uint32_t t[4]; uint32_t mask, pad2[3]; } P = { W, H, 0, 0, { tint_on ? tint_r : 256u, tint_on ? tint_g : 256u, tint_on ? tint_b : 256u, 0 }, 0, {0, 0, 0} };
         unsigned per = (W + RLE_PIECE - 1) / RLE_PIECE, n = per * H;
         uint32_t ch = (0xffu << tol_bits) & 0xff;
-        struct { uint32_t w, h, S, per, nseg, M; } R = { W, H, RLE_PIECE, per, n, ch | ch << 8 | ch << 16 };
+        struct { uint32_t w, h, S, per, nseg, M, unit, cap, share; } R = { W, H, RLE_PIECE, per, n, ch | ch << 8 | ch << 16, 3, 0, 0 };
         id<MTLCommandBuffer> cb = [gq commandBuffer];
         id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
         [en setComputePipelineState:grle[0]]; [en setTexture:tx atIndex:0]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1];
@@ -1118,12 +1170,44 @@ static unsigned gpu_encode24(CVPixelBufferRef pb, int idx) {
         [en dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
         [en setComputePipelineState:grle[2]]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1]; [en setBuffer:g_off offset:0 atIndex:2]; [en setBuffer:gbuf[idx] offset:0 atIndex:3]; [en setBytes:&R length:sizeof R atIndex:4];
         [en dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [en setComputePipelineState:grle[3]]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBuffer:g_tot offset:0 atIndex:1];
+        [en setComputePipelineState:grle[3]]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBuffer:g_tot offset:0 atIndex:1]; [en setBytes:&R length:sizeof R atIndex:2];
         [en dispatchThreads:MTLSizeMake(((size_t)W * H * 3 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
         CFRelease(ct);
         if (cb.error) return 0;
         return (((uint32_t *)g_tot.contents)[0] * 3 + 7) / 8 * 8;
+    }
+}
+
+// Compressed 15-bit with the per-frame byte budget, all on the GPU, into gbuf[idx]. Returns the stream length, 0 if it failed.
+static unsigned gpu_encode15(CVPixelBufferRef pb, int idx) {
+    @autoreleasepool {
+        CVMetalTextureRef ct = NULL;
+        if (CVMetalTextureCacheCreateTextureFromImage(NULL, gtc, pb, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0, &ct) || !ct) return 0;
+        id<MTLTexture> tx = CVMetalTextureGetTexture(ct);
+        struct { uint32_t w, h, pad0, pad1; uint32_t t[4]; uint32_t mask, pad2[3]; } P = { W, H, 0, 0, { tint_on ? tint_r : 256u, tint_on ? tint_g : 256u, tint_on ? tint_b : 256u, 0 }, (uint32_t)row_dither, {0, 0, 0} };
+        struct { uint32_t w, h, S, per, nseg, M, unit, cap, share; } R = { W, H, RLE15_ROW, 1, H, match_mask[level], 2, row_cap, row_cap / H };
+        id<MTLCommandBuffer> cb = [gq commandBuffer];
+        id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+        [en setComputePipelineState:grle15[0]]; [en setTexture:tx atIndex:0]; [en setBuffer:g_sizes offset:0 atIndex:0]; [en setBytes:&P length:sizeof P atIndex:1]; [en setBytes:&R length:sizeof R atIndex:2];
+        [en dispatchThreads:MTLSizeMake((size_t)H * 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [en setComputePipelineState:grle15[1]]; [en setBuffer:g_sizes offset:0 atIndex:0]; [en setBuffer:g_lvl offset:0 atIndex:1]; [en setBytes:&R length:sizeof R atIndex:2];
+        [en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [en setComputePipelineState:grle15[2]]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1]; [en setBuffer:g_lvl offset:0 atIndex:2]; [en setBytes:&P length:sizeof P atIndex:3]; [en setBytes:&R length:sizeof R atIndex:4];
+        [en dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [en setComputePipelineState:grle[1]]; [en setBuffer:g_cnt offset:0 atIndex:0]; [en setBuffer:g_off offset:0 atIndex:1]; [en setBuffer:g_tot offset:0 atIndex:2]; [en setBytes:&R length:sizeof R atIndex:3];
+        [en dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        [en setComputePipelineState:grle[2]]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1]; [en setBuffer:g_off offset:0 atIndex:2]; [en setBuffer:gbuf[idx] offset:0 atIndex:3]; [en setBytes:&R length:sizeof R atIndex:4];
+        [en dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [en setComputePipelineState:grle[3]]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBuffer:g_tot offset:0 atIndex:1]; [en setBytes:&R length:sizeof R atIndex:2];
+        [en dispatchThreads:MTLSizeMake(((size_t)W * H * 2 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        CFRelease(ct);
+        if (cb.error) return 0;
+        unsigned size = (((uint32_t *)g_tot.contents)[0] * 2 + 7) / 8 * 8;
+        if (size > size_high && level < 3) level++;                      // as encode(): the next frames get a coarser or finer match
+        else if (size < size_low && level > 0) level--;
+        return size;
     }
 }
 
@@ -1157,9 +1241,9 @@ static void emit_frame(CVPixelBufferRef pb) {
     for (int i = 0; i < NBUF; i++) if (i != latest && users[i] == 0) { idx = i; break; }
     pthread_mutex_unlock(&mu);
     if (idx < 0) return;
-    if (gpu_on && (!compressed || (comp24 && !row_cap))) {
+    if (gpu_on && (!compressed || (comp24 ? !row_cap : W % 16 == 0))) {
         uint64_t g0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        unsigned len = compressed ? gpu_encode24(pb, idx) : gpu_convert(pb, idx) ? frame_bytes : 0;
+        unsigned len = comp24 ? gpu_encode24(pb, idx) : compressed ? gpu_encode15(pb, idx) : gpu_convert(pb, idx) ? frame_bytes : 0;
         if (len) {
             buflen[idx] = len; last_size = len;
             uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt;
@@ -1541,9 +1625,9 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         }
     }
     if (weak_give_up != FL_GIVE_UP_COLOR) out_ok[OUT_16] = 0;
-    gpu_on = gpu_wanted && (comp24 ? !row_cap : !compressed && (bpp == 3 || (bpp == 2 && dither)));
+    gpu_on = gpu_wanted && (comp24 ? !row_cap : compressed ? W % 16 == 0 : bpp == 3 || (bpp == 2 && dither));
     if (gpu_on) {
-        if (gpu_setup()) printf("GPU conversion on (%s)\n", comp24 ? "compressed 24-bit" : bpp == 3 ? "24-bit" : "16-bit dithered");
+        if (gpu_setup()) printf("GPU conversion on (%s)\n", comp24 ? "compressed 24-bit" : compressed ? "compressed 15-bit" : bpp == 3 ? "24-bit" : "16-bit dithered");
         else { gpu_teardown(); printf("GPU setup failed; using the CPU\n"); }
         fflush(stdout);
     }
