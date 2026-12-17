@@ -529,6 +529,7 @@ struct chip_ev { uint64_t at; uint8_t byte; };
 static struct chip_ev chip_ring[64];
 static volatile unsigned chip_n = 0, chip_printed = 0;
 static unsigned long chip_total = 0;
+static unsigned long mon_reports; static int mon_seen;     // reports acted on; a monitor has been seen connected
 static struct libusb_transfer *intr_xfer; static uint8_t intr_buf[8]; static volatile int intr_pending = 0, intr_claimed = 0;
 static void LIBUSB_CALL intr_cb(struct libusb_transfer *t) {
     intr_pending = 0;
@@ -1122,6 +1123,17 @@ int fl_present(void) {
     return found;
 }
 
+int fl_monitor_present(void) {
+    static libusb_context *probe;
+    if (!probe && libusb_init(&probe)) return 0;
+    libusb_device_handle *d = libusb_open_device_with_vid_pid(probe, 0x1d5c, 0x2000);
+    if (!d) return 0;
+    unsigned char b[4] = {0};
+    int r = libusb_control_transfer(d, 0xC0, 0x40, 0, 0x8000, b, 4, 1000);
+    libusb_close(d);
+    return r == 4 && (b[0] & 1);
+}
+
 void fl_stop(void) {
     if (st_stream) {
         dispatch_semaphore_t s = dispatch_semaphore_create(0);
@@ -1378,6 +1390,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (io_err) FAIL("USB register access failed");
     if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
+    // Status bit 0 is the chip's "monitor connected". A monitor that answers with its identity counts too, in case the bit lies.
+    if (!edid.valid && !(fl_rd(0x8000) & 1) && !io_err) { snprintf(err, errlen, "no monitor on the adapter's HDMI port"); fl_stop(); return FL_NO_MONITOR; }
     build_modes();
     struct mode m = {0};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, want)) m = modes[i];
@@ -1593,6 +1607,8 @@ retry_virtual_display:;
     adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0;
     fw_armed_at = frames_done;                       // set-up is done: a stream that is already stuck restarts at once
     printf("virtual display %u is live\n", vid); fflush(stdout);
+    // Reading the status acknowledges the chip's reports, so that the next change sends a new one.
+    mon_reports = chip_total; mon_seen = fl_rd(0x8000) & 1;
     return 0;
 }
 
@@ -1768,6 +1784,14 @@ int fl_tick(void) {
     }
     if (dev_gone) return -1;
     if (cap_dead) return -2;
+    // The chip reports changes on its interrupt endpoint. A TV in standby stays "connected"; a pulled cable does not.
+    if (chip_total != mon_reports) {
+        mon_reports = chip_total;
+        uint32_t st = fl_rd(0x8000);
+        if (io_err) return -1;
+        if (st & 1) mon_seen = 1;
+        else if (mon_seen) { printf("monitor unplugged from the adapter\n"); fflush(stdout); return -4; }
+    }
     if (frames_done != tk_last) {
         if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
         tk_last = frames_done; tk_stalled = 0; tk_attempts = 0;

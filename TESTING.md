@@ -33,6 +33,7 @@ Record the result of each in the release notes or the issue.
 | H12 | Quit while the display is still starting (menu, and SIGTERM), at a few different moments | The app exits once start-up finishes; it never freezes; the log shows `quitting` then `stopped` |
 | H13 | USB 2.0, start at 720p and at 800x600, a few times each | No `!! USB stall` line after start-up |
 | H14 | Sleep the Mac for a long time (overnight), then unlock | The picture returns within about 20 s of unlocking; a later `wake` report does not restart it |
+| H15 | Pull the HDMI cable, wait, plug it back; TV standby; start with the cable out, then plug it in | Display removed, then back within about 15 s; standby changes nothing; with the cable out the menu says it is waiting for a monitor |
 
 Watch the TV while H2 runs: a stall should look like a short flicker, not a long black screen.
 

@@ -28,6 +28,7 @@ No kext or DriverKit extension, no reduced security needed.
 - A short frame queue (two frames, growing only when frames are late) for low delay.
 - HDMI audio, Night Shift and f.lux tints, the monitor's own name and color from its EDID.
 - Unplug and replug, sleep and wake, and resolution changes from System Settings.
+- Pulling the HDMI cable removes the extra display, and plugging it back brings it back. A TV in standby keeps it.
 - **Weak USB 3 links** (some converters, docks and ports cannot carry 1080p60): the app steps down while macOS keeps its
   1080p desktop. See [Weak USB 3 connections](#weak-usb-3-connections).
 
