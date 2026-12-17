@@ -30,6 +30,7 @@
 #import <Metal/Metal.h>
 #import <IOUSBHost/IOUSBHost.h>
 #import <IOKit/IOKitLib.h>
+#import <DiskArbitration/DiskArbitration.h>
 
 static int verbose = 0;
 static int io_err = 0;                 // set on any failed register access
@@ -110,9 +111,24 @@ static NSString *installer_disk(void) {                     // e.g. "disk4", or 
     IOObjectRelease(it);
     return found;
 }
+// Mounted means macOS has put a volume on it. Asked of DiskArbitration, which does not read the drive.
+static int disk_mounted(NSString *disk) {
+    DASessionRef ds = DASessionCreate(NULL); if (!ds) return 0;
+    DADiskRef d = DADiskCreateFromBSDName(NULL, ds, disk.UTF8String);
+    CFDictionaryRef desc = d ? DADiskCopyDescription(d) : NULL;
+    int mounted = desc && CFDictionaryGetValue(desc, kDADiskDescriptionVolumePathKey) != NULL;
+    if (desc) CFRelease(desc);
+    if (d) CFRelease(d);
+    CFRelease(ds);
+    return mounted;
+}
+// Ejecting while the adapter is being set up, or ejecting a drive that is already gone, stops the pixel stream on a USB 2.0
+// link. So it is done once the picture is up (fl_tick), and only if the volume is mounted. Ejecting a running stream is harmless.
+static int drive_checked;
 static void hide_drive(void) {
+    drive_checked = 1;
     NSString *disk = installer_disk();
-    if (!disk) return;                                       // not there
+    if (!disk || !disk_mounted(disk)) return;                // not there, or already ejected
     NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = @[@"eject", disk];
     t.standardOutput = [NSPipe pipe]; t.standardError = [NSPipe pipe];
     t.terminationHandler = ^(NSTask *done) {                 // not waited for: macOS has taken over a minute to give up (#21)
@@ -1391,7 +1407,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
     printf("pixel stream through %s\n", io_on ? "IOUSBHost (mapped buffers)" : "libusb");
     chip_n = chip_printed = 0; chip_total = 0;
-    hide_drive();
+    drive_checked = 0;
 
     fl_upd(R_RST, 1u << 15, 1u << 15); usleep(10000);
     set_pll(&nominal);
@@ -1807,6 +1823,7 @@ int fl_tick(void) {
         if (st & 1) mon_seen = 1;
         else if (mon_seen) { printf("monitor unplugged from the adapter\n"); fflush(stdout); return -4; }
     }
+    if (!drive_checked && frames_done > 180) hide_drive();      // about three seconds of picture
     if (frames_done != tk_last) {
         if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
         tk_last = frames_done; tk_stalled = 0; tk_attempts = 0;

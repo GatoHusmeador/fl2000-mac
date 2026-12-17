@@ -36,6 +36,7 @@ Record the result of each in the release notes or the issue.
 | H15 | Pull the HDMI cable, wait, plug it back; TV standby; start with the cable out, then plug it in | Display removed, then back within about 15 s; standby changes nothing; with the cable out the menu says it is waiting for a monitor |
 | H16 | Unplug and replug the adapter's USB cable with the installed app running, after `tccutil reset SystemPolicyRemovableVolumes com.gatohusmeador.fl2000display` | `installer drive: ejected` in the log; no prompt about removable volumes |
 | H17 | A build with an older version number, `lastupdatecheck` cleared, started while the display comes up | After 20 s a popup offers the newest release; the display comes up even while the popup is open; Skip This Version stops it asking |
+| H19 | USB 2.0: replug the adapter, then start the app or `./usbdisplay 25` eight times in a row | Every start brings the picture up with no stall; the installer drive is ejected once, a few seconds after the first picture, and never on later starts |
 
 Watch the TV while H2 runs: a stall should look like a short flicker, not a long black screen.
 
