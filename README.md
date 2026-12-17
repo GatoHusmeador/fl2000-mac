@@ -49,7 +49,6 @@ A change of size or refresh rate blanks the screen for a moment. This is for USB
 ## Not finished
 
 - **Very slow paths.** A path too slow even for 720p raw still fails.
-- **After a long sleep** the picture can take about a minute to return (#33).
 - **A macOS prompt** about files on a removable volume appears at start-up, from the adapter's installer drive (#21).
 - **Updates are easy to miss:** a new release only changes the menu text (#20).
 - Not supported: DDC/CI input switching (#2), other FL2000 variants, multiple adapters.
@@ -194,7 +193,7 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 ## Planned
 
 - Standard update notifications (#20).
-- Fix the removable-volume prompt (#21) and the slow return after sleep (#33).
+- Fix the removable-volume prompt (#21).
 - Work out what the chip's interrupt reports mean (#10).
 - DDC/CI input switching (#2): blocked, no way found yet through this adapter.
 
