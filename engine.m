@@ -416,7 +416,7 @@ static struct late_rec late_ring[32];
 static volatile unsigned long late_n; static unsigned long late_printed, late_last_cap, late_bus, late_host;
 static unsigned long adapt_seen; static uint64_t adapt_calm;
 static volatile uint64_t settle_until;                     // late frames during start-up warm-up do not count
-// Colour tint: f.lux, Night Shift and friends set a gamma table on the display. The capture is taken
+// Color tint: f.lux, Night Shift and friends set a gamma table on the display. The capture is taken
 // before that is applied, so we read the table's white point and scale the frames ourselves.
 static volatile int tint_on = 0;
 static int tint_poll = 0;
@@ -792,7 +792,7 @@ static void convert(const uint8_t *src, size_t stride, uint8_t *dst) {
 //   bit 15 clear = repeat the previous pixel this many more times (max 0x7fff)
 // then, like the raw formats, the two dwords of every 8-byte word are swapped.
 // A run never costs more than the pixels it replaces, so a frame is never larger than raw 16-bit.
-// When frames get large, low colour bits are ignored in run matching (slightly lossy).
+// When frames get large, low color bits are ignored in run matching (slightly lossy).
 static const uint16_t match_mask[4] = {0x7fff, 0x7bde, 0x739c, 0x6318};
 static int level = 0;
 // Dither by row, not by pixel: every pixel on a line gets the same nudge before truncating to
@@ -823,7 +823,7 @@ static unsigned finish_stream(uint16_t *o, unsigned n) {
 }
 // Byte budget, row by row (a USB 2 link cannot carry a busy picture at full detail, and a frame that arrives too
 // slowly goes black from that line down). A row that would exceed its share is sent with less horizontal
-// detail: blocks of 4, 8 or 16 pixels in one colour. Flat rows stay sharp and leave their share for later ones.
+// detail: blocks of 4, 8 or 16 pixels in one color. Flat rows stay sharp and leave their share for later ones.
 static unsigned row_cap = 0;               // bytes per frame to stay within, 0 = off
 static void block_row(uint16_t *line, unsigned w, unsigned b) {
     for (unsigned x = 0; x < w; x += b) {
@@ -845,7 +845,7 @@ static unsigned put_row(uint16_t *o, unsigned n, const uint16_t *line, unsigned 
                     run += 4; x += 4; prev = first;
                 }
                 if (x >= W) break;
-                // gravity: a pixel that matches only under the mask but equals the pixel before it exactly is a new flat colour
+                // gravity: a pixel that matches only under the mask but equals the pixel before it exactly is a new flat color
                 if (!((line[x] ^ first) & mask) && !(line[x] != first && line[x] == prev)) { prev = line[x]; run++; x++; continue; }
                 n = put_run(o, n, first, run);
             }
@@ -1509,7 +1509,7 @@ retry_virtual_display:;
         d.name = edid.valid && edid.name[0] ? [NSString stringWithUTF8String:edid.name] : @"USB display (FL2000)";
         d.maxPixelsWide = 1920; d.maxPixelsHigh = 1080;
         d.sizeInMillimeters = edid.mm_w ? CGSizeMake(edid.mm_w, edid.mm_h) : CGSizeMake(509, 286);
-        BOOL real_ident = edid.valid && !generic_ident;       // the monitor's own vendor/product/serial (colour profiles key on them)
+        BOOL real_ident = edid.valid && !generic_ident;       // the monitor's own vendor/product/serial (color profiles key on them)
         d.vendorID = real_ident ? edid.vendor : 0x1d5c; d.productID = real_ident ? edid.product : 0x2000; d.serialNum = real_ident ? edid.serial : 1;
         if (edid.valid && [d respondsToSelector:@selector(setRedPrimary:)]) {
             d.redPrimary = CGPointMake(edid.prim[0], edid.prim[1]); d.greenPrimary = CGPointMake(edid.prim[2], edid.prim[3]);
@@ -1605,7 +1605,7 @@ static int tk_stalled = 0, tk_attempts = 0;
 // Night Shift is not applied through the gamma tables, so ask CoreBrightness. Returns per-channel gains (1 = no tint).
 typedef struct { int hour, minute; } NSTime;
 typedef struct { char active, enabled, sunSchedulePermitted; int mode; NSTime from, to; unsigned long long disableFlags; char available; } NSStatus;
-// The colour matrix macOS itself applies to the real screens (linear light). Its row sums are what white
+// The color matrix macOS itself applies to the real screens (linear light). Its row sums are what white
 // becomes. 0 if this macOS does not offer it, and the caller then works the tint out from the temperature.
 static int color_ramp_gains(float g[3]) {
     static id sys; static int tried;
@@ -1662,7 +1662,7 @@ static void update_tint(void) {
     if (!tinted && tint_on && ++neutral_polls < 8) return;       // wait about 2 s before dropping the tint
     if (tinted) neutral_polls = 0;
     tint_r = (uint8_t)fminf(255.f, gain[0] * 256.f); tint_g = (uint8_t)fminf(255.f, gain[1] * 256.f); tint_b = (uint8_t)fminf(255.f, gain[2] * 256.f);
-    if (tinted != tint_on) { printf("colour tint %s (R %.2f G %.2f B %.2f)\n", tinted ? "on" : "off", gain[0], gain[1], gain[2]); fflush(stdout); }
+    if (tinted != tint_on) { printf("color tint %s (R %.2f G %.2f B %.2f)\n", tinted ? "on" : "off", gain[0], gain[1], gain[2]); fflush(stdout); }
     tint_on = tinted;
 }
 

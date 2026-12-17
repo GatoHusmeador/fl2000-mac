@@ -10,7 +10,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @interface Delegate : NSObject <NSApplicationDelegate>
 @property(strong) NSStatusItem *item;
 @property(strong) NSMenuItem *statusLine, *enableItem, *loginItem, *deepItem, *audioItem, *updateItem;
-@property(strong) NSArray<NSMenuItem *> *modeItems, *colourItems;
+@property(strong) NSArray<NSMenuItem *> *modeItems, *colorItems;
 @property(strong) dispatch_queue_t q;             // serial queue for every engine call
 @property(strong) dispatch_source_t timer;
 @property(strong) id activity;                    // keeps App Nap off while streaming
@@ -25,14 +25,14 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property BOOL usb2, quitting;
 @end
 
-static NSArray *kModes, *kColourTitles;
+static NSArray *kModes, *kColorTitles;
 
 @implementation Delegate
 
 - (NSUserDefaults *)d { return NSUserDefaults.standardUserDefaults; }
 - (BOOL)enabled { return ![self.d boolForKey:@"disabled"]; }
 - (NSString *)mode { return [self.d stringForKey:@"mode"] ?: @"auto"; }
-- (NSInteger)colour { return [self.d objectForKey:@"format"] ? [self.d integerForKey:@"format"] : FL_AUTO; }   // enum fl_format
+- (NSInteger)color { return [self.d objectForKey:@"format"] ? [self.d integerForKey:@"format"] : FL_AUTO; }   // enum fl_format
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     // log to a file in ~/Library/Logs (trim when large)
@@ -56,7 +56,7 @@ static NSArray *kModes, *kColourTitles;
     printf("---- FL2000 Display started %s\n", NSDate.date.description.UTF8String);
 
     kModes = @[ @"720p", @"1080p", @"480p" ];
-    kColourTitles = @[ @"Compressed 16-bit", @"16-bit raw, dithered", @"16-bit raw", @"24-bit raw", @"Compressed 24-bit (experimental)", @"Auto (recommended): 24-bit on USB 3, compressed on USB 2" ];
+    kColorTitles = @[ @"Compressed 16-bit", @"16-bit raw, dithered", @"16-bit raw", @"24-bit raw", @"Compressed 24-bit (experimental)", @"Auto (recommended): 24-bit on USB 3, compressed on USB 2" ];
 
     // A menu-bar app is a background app: without this macOS throttles its timers and threads
     // (App Nap) and the USB stream stalls every few seconds.
@@ -312,7 +312,7 @@ static void failAlert(NSString *what, NSString *why) {
     [self.d setObject:it.representedObject forKey:@"mode"];
     dispatch_async(self.q, ^{ [self applySettings]; });
 }
-- (void)pickColour:(NSMenuItem *)it {
+- (void)pickColor:(NSMenuItem *)it {
     [self.d setInteger:it.tag forKey:@"format"];
     dispatch_async(self.q, ^{ [self applySettings]; });
 }
@@ -416,7 +416,7 @@ static void failAlert(NSString *what, NSString *why) {
     self.weakLink = nil;
     self.state = StStarting; [self refreshUI];
     char err[256] = "";
-    NSInteger c = [self colour];
+    NSInteger c = [self color];
     fl_set_buffering([self.d objectForKey:@"deepbuf"] ? (int)[self.d boolForKey:@"deepbuf"] : 2);   // default: adaptive
     fl_set_gpu([self.d objectForKey:@"gpu"] ? [self.d boolForKey:@"gpu"] : YES);   // raw formats are converted on the GPU unless `gpu` is set to false
     fl_set_iousb([self.d objectForKey:@"iousb"] ? [self.d boolForKey:@"iousb"] : YES);   // raw frames go through IOUSBHost unless `iousb` is set to false
