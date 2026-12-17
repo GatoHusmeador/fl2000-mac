@@ -18,6 +18,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property AppState state;
 @property(copy) NSString *message;
 @property int ticks, holdoff;                      // holdoff counts 250 ms ticks
+@property BOOL updatePopupOpen;
 @property BOOL sleeping, askedForAccess, noMonitor;
 @property(copy) NSString *weakLink;
 @property(strong) NSMenu *weakMenu;
@@ -68,6 +69,7 @@ static NSArray *kModes, *kColorTitles;
     [self buildMenu];
     [self refreshUI];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self quietUpdateCheck]; });
+    [NSTimer scheduledTimerWithTimeInterval:3600 target:self selector:@selector(quietUpdateCheck) userInfo:nil repeats:YES];   // the app runs for days
 
     NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
     [nc addObserver:self selector:@selector(willSleep:) name:NSWorkspaceWillSleepNotification object:nil];
@@ -226,24 +228,41 @@ static int compareVersions(NSString *a, NSString *b) {
         done(best, bestURL ?: kProjectURL, bestZip, best ? nil : @"no releases found");
     }] resume];
 }
+// Alerts are shown from a run loop source, never from a block on the main queue: while such a block sits in a modal
+// alert the main queue is not served, and a start-up on the engine queue would wait for the alert to be closed.
 - (void)checkUpdates:(id)s {
     [self lookForUpdate:^(NSString *latest, NSString *url, NSString *zip, NSString *err) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSAlert *a = [[NSAlert alloc] init];
-            if (err) { a.messageText = @"Could not check for updates"; a.informativeText = err; [a addButtonWithTitle:@"OK"]; [a runModal]; return; }
-            BOOL newer = compareVersions(latest, [self version]) > 0;
-            BOOL canInstall = newer && zip && [[NSFileManager defaultManager] isWritableFileAtPath:NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent];
-            a.messageText = newer ? [NSString stringWithFormat:@"%@ is available", latest] : @"You're up to date";
-            a.informativeText = [NSString stringWithFormat:@"You have %@. The newest release is %@.%@", [self version], latest,
-                canInstall ? @"\n\nInstall Update downloads it, replaces this app, clears the old Screen Recording entry and restarts. You will need to allow Screen Recording once more (System Settings > Privacy & Security)." : (newer ? @" Download it from the release page." : @"")];
-            if (canInstall) [a addButtonWithTitle:@"Install Update"];
-            if (newer) { [a addButtonWithTitle:@"Open Release Page"]; [a addButtonWithTitle:@"Later"]; } else [a addButtonWithTitle:@"OK"];
-            [NSApp activateIgnoringOtherApps:YES];
-            NSModalResponse r = [a runModal];
-            if (canInstall && r == NSAlertFirstButtonReturn) [self installUpdate:zip version:latest];
-            else if (newer && r == (canInstall ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn)) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
-        });
+        NSDictionary *u = err ? @{@"error": err} : @{@"latest": latest, @"url": url, @"zip": zip ?: @"", @"asked": @YES};
+        [self performSelectorOnMainThread:@selector(showUpdate:) withObject:u waitUntilDone:NO];
     }];
+}
+// Asked for from the menu, or found by the daily check (then only if newer and not skipped).
+- (void)showUpdate:(NSDictionary *)u {
+    if (self.updatePopupOpen) return;
+    NSAlert *a = [[NSAlert alloc] init];
+    NSString *latest = u[@"latest"], *zip = u[@"zip"];
+    BOOL asked = [u[@"asked"] boolValue] || u[@"error"], newer = latest && compareVersions(latest, [self version]) > 0;
+    BOOL canInstall = newer && zip.length && [[NSFileManager defaultManager] isWritableFileAtPath:NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent];
+    NSMutableArray<NSString *> *buttons = [NSMutableArray array];
+    if (u[@"error"]) { a.messageText = @"Could not check for updates"; a.informativeText = u[@"error"]; }
+    else {
+        a.messageText = newer ? [NSString stringWithFormat:@"%@ is available", latest] : @"You're up to date";
+        a.informativeText = [NSString stringWithFormat:@"You have %@. The newest release is %@.%@", [self version], latest,
+            canInstall ? @"\n\nInstall Update downloads it, replaces this app, clears the old Screen Recording entry and restarts. You will need to allow Screen Recording once more (System Settings > Privacy & Security)." : (newer ? @" Download it from the release page." : @"")];
+    }
+    if (canInstall) [buttons addObject:@"Install Update"];
+    if (newer && (asked || !canInstall)) [buttons addObject:@"Open Release Page"];
+    [buttons addObject:newer ? @"Later" : @"OK"];
+    if (newer && !asked) [buttons addObject:@"Skip This Version"];
+    for (NSString *b in buttons) [a addButtonWithTitle:b];
+    [NSApp activateIgnoringOtherApps:YES];
+    self.updatePopupOpen = YES;
+    NSInteger r = [a runModal] - NSAlertFirstButtonReturn;
+    self.updatePopupOpen = NO;
+    NSString *picked = r >= 0 && r < (NSInteger)buttons.count ? buttons[r] : nil;
+    if ([picked isEqualToString:@"Install Update"]) [self installUpdate:zip version:latest];
+    else if ([picked isEqualToString:@"Open Release Page"]) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:u[@"url"]]];
+    else if ([picked isEqualToString:@"Skip This Version"]) [self.d setObject:latest forKey:@"skippedUpdate"];
 }
 static void failAlert(NSString *what, NSString *why) {
     dispatch_async(dispatch_get_main_queue(), ^{ NSAlert *a = [[NSAlert alloc] init]; a.messageText = what; a.informativeText = why; [a addButtonWithTitle:@"OK"]; [NSApp activateIgnoringOtherApps:YES]; [a runModal]; });
@@ -285,15 +304,17 @@ static void failAlert(NSString *what, NSString *why) {
         dispatch_async(dispatch_get_main_queue(), ^{ [NSApp performSelector:@selector(terminate:) withObject:nil afterDelay:0]; });
     }] resume];
 }
-- (void)quietUpdateCheck {          // once a day at most; only changes the menu item. Hidden default `updatecheck` = false turns it off.
+- (void)quietUpdateCheck {          // once a day at most. Hidden default `updatecheck` = false turns it off.
     if ([self.d objectForKey:@"updatecheck"] && ![self.d boolForKey:@"updatecheck"]) return;
     NSDate *last = [self.d objectForKey:@"lastupdatecheck"];
     if (last && -[last timeIntervalSinceNow] < 86400) return;
     [self lookForUpdate:^(NSString *latest, NSString *url, NSString *zip, NSString *err) {
         if (err) return;
         [self.d setObject:NSDate.date forKey:@"lastupdatecheck"];
-        if (compareVersions(latest, [self version]) > 0)
-            dispatch_async(dispatch_get_main_queue(), ^{ self.updateItem.title = [NSString stringWithFormat:@"Update available: %@…", latest]; });
+        if (compareVersions(latest, [self version]) <= 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{ self.updateItem.title = [NSString stringWithFormat:@"Update available: %@…", latest]; });
+        if (![latest isEqualToString:[self.d stringForKey:@"skippedUpdate"]])
+            [self performSelectorOnMainThread:@selector(showUpdate:) withObject:@{@"latest": latest, @"url": url, @"zip": zip ?: @""} waitUntilDone:NO];
     }];
 }
 - (void)showAbout:(id)s {
