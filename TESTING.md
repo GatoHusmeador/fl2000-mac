@@ -32,6 +32,7 @@ Record the result of each in the release notes or the issue.
 | H11 | USB 3.0 through a slow path, 1080p; repeat for each "When the connection is weak" choice, with a still desktop too | `link check:` below 57, then `weak link: sending ...`; macOS still shows 1080p; sound plays |
 | H12 | Quit while the display is still starting (menu, and SIGTERM), at a few different moments | The app exits once start-up finishes; it never freezes; the log shows `quitting` then `stopped` |
 | H13 | USB 2.0, start at 720p and at 800x600, a few times each | No `!! USB stall` line after start-up |
+| H15 | Pull the HDMI cable, wait, plug it back; TV standby; start with the cable out, then plug it in | Display removed, then back within about 15 s; standby changes nothing; with the cable out the menu says it is waiting for a monitor |
 
 Watch the TV while H2 runs: a stall should look like a short flicker, not a long black screen.
 

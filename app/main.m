@@ -18,7 +18,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property AppState state;
 @property(copy) NSString *message;
 @property int ticks, holdoff;                      // holdoff counts 250 ms ticks
-@property BOOL sleeping, askedForAccess;
+@property BOOL sleeping, askedForAccess, noMonitor;
 @property(copy) NSString *weakLink;
 @property(strong) NSMenu *weakMenu;
 @property(strong) NSMenuItem *weakItem;
@@ -157,7 +157,7 @@ static NSArray *kModes, *kColorTitles;
         switch (st) {
             case StRunning:  line = self.weakLink ? [@"Weak connection: sending " stringByAppendingString:self.weakLink] : [NSString stringWithFormat:@"Streaming %s", fl_current_mode()]; break;
             case StStarting: line = @"Starting…"; break;
-            case StWaiting:  line = @"Waiting for the adapter (plug it in)"; sym = @"waiting"; break;
+            case StWaiting:  line = self.noMonitor ? @"Waiting for a monitor (connect the HDMI cable)" : @"Waiting for the adapter (plug it in)"; sym = @"waiting"; break;
             case StDisabled: line = @"Off"; sym = @"off"; break;
             case StSleeping: line = @"Paused while the Mac sleeps"; break;
             case StError:    line = [@"Problem: " stringByAppendingString:msg ?: @""]; sym = @"error"; break;
@@ -387,6 +387,7 @@ static void failAlert(NSString *what, NSString *why) {
         // No fl_present() poll here: enumerating USB while streaming disturbs the adapter. Unplugging is
         // detected from the transfer errors (fl_tick returns -1).
         if (r) {
+            self.noMonitor = r == -4;
             if (r == -3) [self.d setObject:[NSString stringWithUTF8String:fl_requested_mode()] forKey:@"mode"];
             printf("stream ended (%d); stopping\n", r);
             fl_stop();
@@ -400,7 +401,10 @@ static void failAlert(NSString *what, NSString *why) {
     if (self.sleeping || ![self enabled]) return;
     if (self.state == StDisabled || self.state == StSleeping) self.state = StWaiting;
     if (self.ticks % 8 != 0) return;                       // look for the adapter every 2 s
+    // With no monitor, only ask the adapter whether one has appeared; try a full start now and then in case it cannot tell.
+    if (self.noMonitor && self.ticks % 120 != 0 && fl_present() && !fl_monitor_present()) return;
     if (!fl_present()) {
+        self.noMonitor = NO;
         if (self.state == StError) { self.state = StWaiting; [self refreshUI]; }
         return;
     }
@@ -426,7 +430,12 @@ static void failAlert(NSString *what, NSString *why) {
     fl_set_depth((int)[self.d integerForKey:@"depth"]);           // hidden: fixed frames in flight (2-6), 0 = adaptive
     fl_set_weak((int)[self.d integerForKey:@"weakGiveUp"], [self.d integerForKey:@"weakHz"] >= 40, [self.d integerForKey:@"weakHz"] >= 50);
     int rc = fl_start([[self mode] UTF8String], (enum fl_format)c, err, sizeof err);
-    if (rc) {
+    BOOL was = self.noMonitor;
+    self.noMonitor = rc == FL_NO_MONITOR;
+    if (rc == FL_NO_MONITOR) {
+        if (!was) printf("%s\n", err);
+        self.state = StWaiting; self.message = @""; self.holdoff = 8;
+    } else if (rc) {
         printf("start failed: %s\n", err);
         self.state = StError; self.message = [NSString stringWithUTF8String:err];
         self.holdoff = 120;                                 // retry in 30 s (a retry blanks the monitor)
