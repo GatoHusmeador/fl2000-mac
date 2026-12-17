@@ -8,7 +8,7 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Current release: [0.4.7](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
+> **Current release: [0.4.8](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
 > Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
 ## Install
@@ -144,6 +144,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Weak USB 3 link (0.4.7, one marginal path): each choice stepped down and held its picture; a 20 minute compressed run
   had four brief freezes. Not yet checked on a fast link that nothing steps down when it should not.
 - USB 2.0 (0.4.7): eight starts at 720p and 800x600 with no stall.
+- 0.4.8: HDMI cable unplug and replug, TV standby, and starting with no cable, on a TV. Unlock after sleep was only
+  simulated. The update popup offered and installed a newer release once.
 - Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. After a deep sleep the extra display can take
   longer to come back, and it appears only after you unlock.
 
