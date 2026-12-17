@@ -50,14 +50,13 @@ A change of size or refresh rate blanks the screen for a moment. This is for USB
 ## Not finished
 
 - **Very slow paths.** A path too slow even for 720p raw still fails.
-- **Updates are easy to miss:** a new release only changes the menu text (#20).
 - Not supported: DDC/CI input switching (#2), other FL2000 variants, multiple adapters.
 
 ## Updates
 
-The menu has **Check for Updates…** (and a quiet check once a day, which only changes the menu text; the hidden
-`updatecheck` default turns it off). It asks GitHub's public release list, sending only the app name and version. If a newer release exists
-it offers **Install Update**: it downloads the release zip, checks it is a newer copy of this app with a valid
+Once a day the app looks for a newer release and, if there is one, asks whether to install it: **Install Update**,
+**Later** (asks again the next day) or **Skip This Version**. **Check for Updates…** in the menu does the same on demand;
+the hidden `updatecheck` default turns the daily check off. It asks GitHub's public release list, sending only the app name and version. **Install Update** downloads the release zip, checks it is a newer copy of this app with a valid
 signature, then quits, replaces the app, clears the old Screen Recording entry (it belongs to the old signature) and
 reopens it. You allow Screen Recording once more afterwards. If the app is not in a writable folder it just opens the
 release page.
@@ -192,7 +191,6 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Planned
 
-- Standard update notifications (#20).
 - Work out what the chip's interrupt reports mean (#10).
 - DDC/CI input switching (#2): blocked, no way found yet through this adapter.
 
