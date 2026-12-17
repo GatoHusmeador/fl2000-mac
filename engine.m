@@ -30,6 +30,7 @@
 #import <Metal/Metal.h>
 #import <IOUSBHost/IOUSBHost.h>
 #import <IOKit/IOKitLib.h>
+#import <DiskArbitration/DiskArbitration.h>
 
 static int verbose = 0;
 static int io_err = 0;                 // set on any failed register access
@@ -110,9 +111,24 @@ static NSString *installer_disk(void) {                     // e.g. "disk4", or 
     IOObjectRelease(it);
     return found;
 }
+// Mounted means macOS has put a volume on it. Asked of DiskArbitration, which does not read the drive.
+static int disk_mounted(NSString *disk) {
+    DASessionRef ds = DASessionCreate(NULL); if (!ds) return 0;
+    DADiskRef d = DADiskCreateFromBSDName(NULL, ds, disk.UTF8String);
+    CFDictionaryRef desc = d ? DADiskCopyDescription(d) : NULL;
+    int mounted = desc && CFDictionaryGetValue(desc, kDADiskDescriptionVolumePathKey) != NULL;
+    if (desc) CFRelease(desc);
+    if (d) CFRelease(d);
+    CFRelease(ds);
+    return mounted;
+}
+// Ejecting while the adapter is being set up, or ejecting a drive that is already gone, stops the pixel stream on a USB 2.0
+// link. So it is done once the picture is up (fl_tick), and only if the volume is mounted. Ejecting a running stream is harmless.
+static int drive_checked;
 static void hide_drive(void) {
+    drive_checked = 1;
     NSString *disk = installer_disk();
-    if (!disk) return;                                       // not there
+    if (!disk || !disk_mounted(disk)) return;                // not there, or already ejected
     NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = @[@"eject", disk];
     t.standardOutput = [NSPipe pipe]; t.standardError = [NSPipe pipe];
     t.terminationHandler = ^(NSTask *done) {                 // not waited for: macOS has taken over a minute to give up (#21)
@@ -442,8 +458,6 @@ static char req_mode[16] = "";
 const char *fl_current_mode(void) { return cur_mode; }
 const char *fl_requested_mode(void) { return req_mode; }
 static volatile uint8_t tint_r = 255, tint_g = 255, tint_b = 255;
-static inline uint8x8_t sc8(uint8x8_t v, uint8x8_t g) { return vrshrn_n_u16(vmull_u8(v, g), 8); }
-static inline uint8x16_t sc16(uint8x16_t v, uint8x8_t g) { return vcombine_u8(sc8(vget_low_u8(v), g), sc8(vget_high_u8(v), g)); }
 void fl_set_buffering(int mode) { buf_mode = mode; }
 static uint8_t *bufs[NBUF];
 static unsigned buflen[NBUF];             // bytes to send for each buffer
@@ -464,7 +478,7 @@ static struct slot slots[SLOTS];
 
 // Pixel stream through Apple's IOUSBHost (raw formats): its I/O buffers are mapped for the USB controller once, while
 // libusb makes the kernel map each 6 MB frame on every send. Registers and chip events stay on libusb.
-static int gpu_wanted = 0, gpu_on = 0;
+static int gpu_on = 0;
 static int io_wanted = 1, io_on = 0;
 static IOUSBHostInterface *io_intf; static IOUSBHostPipe *io_pipe; static NSMutableData *io_data[NBUF];
 void fl_set_iousb(int on) { io_wanted = on; }
@@ -762,45 +776,6 @@ static void restart_stream(void) {
 
 // ---------------- BGRA (macOS) -> wire format: drop alpha, then swap the two dwords of every 8-byte word
 static int dither = 1;
-static const uint8_t bm[4][4] = {{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
-static uint8_t bay5[4][8], bay6[4][8];
-static void init_dither(void) {
-    for (int y = 0; y < 4; y++) for (int x = 0; x < 8; x++) { bay5[y][x] = bm[y][x & 3] / 2; bay6[y][x] = bm[y][x & 3] / 4; }
-}
-static void convert(const uint8_t *src, size_t stride, uint8_t *dst) {
-    for (unsigned y = 0; y < H; y++) {
-        const uint8_t *s = src + y * stride;
-        uint8_t *d = dst + (size_t)y * W * bpp;
-        unsigned x = 0;
-        if (bpp == 2) {
-            uint16_t *o = (uint16_t *)d;
-            for (; x + 8 <= W; x += 8) {
-                uint8x8x4_t p = vld4_u8(s + x * 4);          // B G R A
-                if (tint_on) { p.val[0] = sc8(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc8(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc8(p.val[2], vdup_n_u8(tint_r)); }
-                if (dither) {                                  // 4x4 ordered dither before truncation
-                    uint8x8_t n5 = vld1_u8(bay5[y & 3]), n6 = vld1_u8(bay6[y & 3]);
-                    p.val[0] = vqadd_u8(p.val[0], n5); p.val[1] = vqadd_u8(p.val[1], n6); p.val[2] = vqadd_u8(p.val[2], n5);
-                }
-                uint16x8_t r = vshll_n_u8(p.val[2], 8), g = vshll_n_u8(p.val[1], 8), b = vshll_n_u8(p.val[0], 8);
-                uint16x8_t v = vsriq_n_u16(r, g, 5);
-                v = vsriq_n_u16(v, b, 11);
-                vst1q_u16(o + x, v);
-            }
-            for (; x < W; x++) o[x] = ((s[x*4+2] & 0xf8) << 8) | ((s[x*4+1] & 0xfc) << 3) | (s[x*4] >> 3);
-            continue;
-        }
-        for (; x + 16 <= W; x += 16) {
-            uint8x16x4_t p = vld4q_u8(s + x * 4);
-            if (tint_on) { p.val[0] = sc16(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc16(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc16(p.val[2], vdup_n_u8(tint_r)); }
-            uint8x16x3_t o = {{p.val[0], p.val[1], p.val[2]}};
-            vst3q_u8(d + x * 3, o);
-        }
-        for (; x < W; x++) { d[x * 3] = s[x * 4]; d[x * 3 + 1] = s[x * 4 + 1]; d[x * 3 + 2] = s[x * 4 + 2]; }
-    }
-    uint64_t *q = (uint64_t *)dst;
-    size_t n = frame_bytes / 8;
-    for (size_t i = 0; i < n; i++) q[i] = (q[i] >> 32) | (q[i] << 32);
-}
 
 // ---------------- compressed format: the chip's 16-bit run-length mode (RGB555) ----------------
 // The stream is little-endian 16-bit units:
@@ -814,7 +789,6 @@ static int level = 0;
 // Dither by row, not by pixel: every pixel on a line gets the same nudge before truncating to
 // 5 bits, so band edges are staggered between lines while horizontal runs stay intact.
 static int row_dither = 1;
-static const uint8_t row_nudge[4] = {0, 4, 2, 6};
 static unsigned size_high = 2000000u, size_low = 900000u;   // 16-bit compressed: frame size above/below which the next frames get a coarser/finer level (FL_CAP=<bytes> sets the high mark; the low mark is 0.8x)
 
 static inline unsigned put_run(uint16_t *o, unsigned n, uint16_t px, unsigned len) {
@@ -841,73 +815,6 @@ static unsigned finish_stream(uint16_t *o, unsigned n) {
 // slowly goes black from that line down). A row that would exceed its share is sent with less horizontal
 // detail: blocks of 4, 8 or 16 pixels in one color. Flat rows stay sharp and leave their share for later ones.
 static unsigned row_cap = 0;               // bytes per frame to stay within, 0 = off
-static void block_row(uint16_t *line, unsigned w, unsigned b) {
-    for (unsigned x = 0; x < w; x += b) {
-        unsigned e = x + b < w ? b : w - x, r = 0, g = 0, bl = 0;
-        for (unsigned i = 0; i < e; i++) { uint16_t p = line[x + i]; r += p >> 10; g += p >> 5 & 31; bl += p & 31; }
-        uint16_t avg = (uint16_t)((r / e) << 10 | (g / e) << 5 | (bl / e));
-        for (unsigned i = 0; i < e; i++) line[x + i] = avg;
-    }
-}
-static unsigned put_row(uint16_t *o, unsigned n, const uint16_t *line, unsigned *prun, uint16_t *pfirst, uint16_t *pprev, uint16_t mask) {
-    unsigned run = *prun, x = 0;
-    uint16_t first = *pfirst, prev = *pprev;
-        while (x < W) {
-            if (run) {
-                uint64_t first4 = first * 0x0001000100010001ull;
-                while (x + 4 <= W) {                    // fast path through long runs
-                    uint64_t four; memcpy(&four, line + x, 8);
-                    if (four != first4) break;          // exact only: near matches go through the gravity check below
-                    run += 4; x += 4; prev = first;
-                }
-                if (x >= W) break;
-                // gravity: a pixel that matches only under the mask but equals the pixel before it exactly is a new flat color
-                if (!((line[x] ^ first) & mask) && !(line[x] != first && line[x] == prev)) { prev = line[x]; run++; x++; continue; }
-                n = put_run(o, n, first, run);
-            }
-            first = line[x++]; run = 1; prev = first;
-        }
-    *prun = run; *pfirst = first; *pprev = prev;
-    return n;
-}
-static unsigned encode(const uint8_t *src, size_t stride, uint8_t *dst) {
-    static uint16_t line[1920 + 8];
-    uint16_t *o = (uint16_t *)dst;
-    unsigned n = 0, run = 0;
-    uint16_t first = 0, prev = 0, mask = match_mask[level];
-    unsigned share = row_cap / H;
-    int credit = (int)(row_cap / 4);            // a little in hand for the first rows
-    for (unsigned y = 0; y < H; y++) {
-        const uint8_t *s = src + y * stride;
-        unsigned x = 0;
-        uint8_t nudge = row_dither ? row_nudge[y & 3] : 0;
-        uint8x8_t nv = vdup_n_u8(nudge);
-        for (; x + 8 <= W; x += 8) {                    // BGRA -> 0RRRRRGGGGGBBBBB
-            uint8x8x4_t p = vld4_u8(s + x * 4);
-            if (tint_on) { p.val[0] = sc8(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc8(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc8(p.val[2], vdup_n_u8(tint_r)); }
-            p.val[0] = vqadd_u8(p.val[0], nv); p.val[1] = vqadd_u8(p.val[1], nv); p.val[2] = vqadd_u8(p.val[2], nv);
-            uint16x8_t v = vshrq_n_u16(vshll_n_u8(p.val[2], 8), 1);
-            v = vsriq_n_u16(v, vshll_n_u8(p.val[1], 8), 6);
-            v = vsriq_n_u16(v, vshll_n_u8(p.val[0], 8), 11);
-            vst1q_u16(line + x, v);
-        }
-        for (; x < W; x++) line[x] = ((s[x*4+2] >> 3) << 10) | ((s[x*4+1] >> 3) << 5) | (s[x*4] >> 3);
-        unsigned n0 = n, run0 = run; uint16_t first0 = first, prev0 = prev;
-        n = put_row(o, n, line, &run, &first, &prev, mask);
-        for (unsigned b = 4; row_cap && b <= 16 && (int)(n - n0) * 2 > credit; b *= 2) {       // over budget: redo the row coarser
-            block_row(line, W, b);
-            n = n0; run = run0; first = first0; prev = prev0;
-            n = put_row(o, n, line, &run, &first, &prev, mask);
-        }
-        credit += (int)share - (int)(n - n0) * 2;
-        if (credit > (int)(row_cap / 4)) credit = (int)(row_cap / 4);
-    }
-    if (run) n = put_run_end(o, n, first, run);
-    unsigned size = finish_stream(o, n);
-    if (size > size_high && level < 3) level++;
-    else if (size < size_low && level > 0) level--;
-    return size;
-}
 
 // 24-bit variant: 3-byte units. Literal pixel = B, G, (R >> 1) | 0x80 (red keeps 7 bits); repeat count =
 // 3-byte little-endian number with the top bit clear (max 0x7fffff).
@@ -932,63 +839,10 @@ static unsigned finish_stream24(uint8_t *o, unsigned n) {
 // Pixels whose channels differ only in the lowest TOL_BITS bits count as equal, so smooth gradients form
 // runs. The run shows its first pixel, so the error is at most (2^TOL_BITS - 1) shades per channel.
 static int tol_bits = 2;
-static void block_row24(uint32_t *line, unsigned w, unsigned b) {
-    for (unsigned x = 0; x < w; x += b) {
-        unsigned e = x + b < w ? b : w - x, c0 = 0, c1 = 0, c2 = 0;
-        for (unsigned i = 0; i < e; i++) { uint32_t p = line[x + i]; c0 += p & 255; c1 += p >> 8 & 255; c2 += p >> 16 & 255; }
-        uint32_t avg = c0 / e | (c1 / e) << 8 | (c2 / e & 0xfe) << 16;
-        for (unsigned i = 0; i < e; i++) line[x + i] = avg;
-    }
-}
-static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
-    static uint32_t line[1920 + 8];
-    unsigned n = 0, run = 0;
-    uint32_t first = 0, prev = 0;
-    uint32_t ch = (0xffu << tol_bits) & 0xff, M = ch | ch << 8 | ch << 16;
-    unsigned share = row_cap / H;
-    int credit = (int)(row_cap / 4);
-    for (unsigned y = 0; y < H; y++) {
-        const uint8_t *s = src + y * stride;
-        unsigned x = 0;
-        for (; x + 8 <= W; x += 8) {                    // BGRA -> B | G<<8 | (R & 0xfe)<<16
-            uint8x8x4_t p = vld4_u8(s + x * 4);
-            if (tint_on) { p.val[0] = sc8(p.val[0], vdup_n_u8(tint_b)); p.val[1] = sc8(p.val[1], vdup_n_u8(tint_g)); p.val[2] = sc8(p.val[2], vdup_n_u8(tint_r)); }
-            p.val[2] = vand_u8(p.val[2], vdup_n_u8(0xfe)); p.val[3] = vdup_n_u8(0);
-            vst4_u8((uint8_t *)(line + x), p);
-        }
-        for (; x < W; x++) line[x] = s[x*4] | (s[x*4+1] << 8) | ((s[x*4+2] & 0xfe) << 16);
-        x = 0;
-        unsigned n0 = n, run0 = run, b = 4; uint32_t first0 = first, prev0 = prev;
-    again:
-        while (x < W) {
-            if (run) {
-                uint64_t first2 = ((uint64_t)first << 32) | first;
-                while (x + 2 <= W) {
-                    uint64_t two; memcpy(&two, line + x, 8);
-                    if (two != first2) break;
-                    run += 2; x += 2; prev = first;
-                }
-                if (x >= W) break;
-                if (!((line[x] ^ first) & M) && !(line[x] != first && line[x] == prev)) { prev = line[x]; run++; x++; continue; }
-                n = put_run24(dst, n, first, run);
-            }
-            first = line[x++]; run = 1; prev = first;
-        }
-        if (row_cap && b <= 16 && (int)(n - n0) > credit) {          // over budget: redo the row coarser (as in the 16-bit mode)
-            block_row24(line, W, b); b *= 2;
-            n = n0; run = run0; first = first0; prev = prev0; x = 0;
-            goto again;
-        }
-        credit += (int)share - (int)(n - n0);
-        if (credit > (int)(row_cap / 4)) credit = (int)(row_cap / 4);
-    }
-    if (run) n = put_run24_end(dst, n, first, run);
-    return finish_stream24(dst, n);
-}
 
 // ---------------- GPU conversion and compression (Metal) ----------------
 // Reads the captured IOSurface as a texture (no copy) and writes the wire format straight into the buffer USB sends from.
-// Compressed 24-bit is made the same way as encode24(), in four steps: every piece of a row (RLE_PIECE pixels) is
+// Compressed 24-bit (and 15-bit, below) is made the same way as encode24(), in four steps: every piece of a row (RLE_PIECE pixels) is
 // run-length coded on its own, the piece sizes are added up, the pieces are packed one after another, and the stream is
 // padded and its dwords swapped. A run never crosses a piece, which costs well under 1% in size.
 static NSString *gpu_src = @
@@ -1006,10 +860,10 @@ static NSString *gpu_src = @
 // 565 dithered: one thread = 4 pixels = 1 qword
 "kernel void raw565(texture2d<float,access::read> t[[texture(0)]], device ushort* o[[buffer(0)]], constant P& c[[buffer(1)]], uint gid[[thread_position_in_grid]]){\n"
 "  uint p0=gid*4; if(p0>=c.w*c.h) return; uint y=p0/c.w, x=p0%c.w; ushort u[4];\n"
-"  for(uint i=0;i<4;i++){ uint3 v=px(t,uint2(x+i,y),c); uint n=bm[(y&3)*4+((x+i)&3)]; uint r=min(v.x+n/2,255u), g=min(v.y+n/4,255u), bb=min(v.z+n/2,255u);\n"
+"  for(uint i=0;i<4;i++){ uint3 v=px(t,uint2(x+i,y),c); uint n=c.mask?bm[(y&3)*4+((x+i)&3)]:0u; uint r=min(v.x+n/2,255u), g=min(v.y+n/4,255u), bb=min(v.z+n/2,255u);\n"
 "    u[i]=((r&0xf8)<<8)|((g&0xfc)<<3)|(bb>>3); }\n"
 "  uint base=gid*4; o[base]=u[2];o[base+1]=u[3];o[base+2]=u[0];o[base+3]=u[1]; }\n"
-"struct R { uint w, h, S, per_row, nseg, M; };\n"
+"struct R { uint w, h, S, per_row, nseg, M, unit, cap, share; };\n"
 "inline uint emitu(device uchar* o, uint n, uint p, uint len){\n"
 "  o[n*3]=p&0xff; o[n*3+1]=(p>>8)&0xff; o[n*3+2]=((p>>17)&0x7f)|0x80; n++; len--;\n"
 "  if(len){ o[n*3]=len&0xff; o[n*3+1]=(len>>8)&0xff; o[n*3+2]=(len>>16)&0x7f; n++; }\n"
@@ -1037,23 +891,69 @@ static NSString *gpu_src = @
 "  if(tid==1023) total[0]=part[1023]; }\n"
 // 3: pack the pieces
 "kernel void rle3(device const uchar* scr[[buffer(0)]], device const uint* cnt[[buffer(1)]], device const uint* off[[buffer(2)]], device uchar* out[[buffer(3)]], constant R& r[[buffer(4)]], uint g[[thread_position_in_grid]]){\n"
-"  if(g>=r.nseg) return; device const uchar* s=scr+(ulong)g*r.S*3; device uchar* d=out+(ulong)off[g]*3; uint n=cnt[g]*3; for(uint i=0;i<n;i++) d[i]=s[i]; }\n"
+"  if(g>=r.nseg) return; device const uchar* s=scr+(ulong)g*r.S*r.unit; device uchar* d=out+(ulong)off[g]*r.unit; uint n=cnt[g]*r.unit; for(uint i=0;i<n;i++) d[i]=s[i]; }\n"
 // 4: pad to 8 bytes with 0x80 and swap the two dwords of every 8-byte word
-"kernel void rle4(device uchar* out[[buffer(0)]], device const uint* total[[buffer(1)]], uint g[[thread_position_in_grid]]){\n"
-"  uint bytes=total[0]*3, words=(bytes+7)/8; if(g>=words) return; uchar b[8]; for(uint i=0;i<8;i++){ uint k=g*8+i; b[i]=k<bytes?out[k]:0x80; }\n"
-"  for(uint i=0;i<4;i++){ out[g*8+i]=b[4+i]; out[g*8+4+i]=b[i]; } }\n";
+"kernel void rle4(device uchar* out[[buffer(0)]], device const uint* total[[buffer(1)]], constant R& r[[buffer(2)]], uint g[[thread_position_in_grid]]){\n"
+"  uint bytes=total[0]*r.unit, words=(bytes+7)/8; if(g>=words) return; uchar b[8]; for(uint i=0;i<8;i++){ uint k=g*8+i; b[i]=k<bytes?out[k]:0x80; }\n"
+"  for(uint i=0;i<4;i++){ out[g*8+i]=b[4+i]; out[g*8+4+i]=b[i]; } }\n"
+// A byte budget per frame (the 15-bit format always; the 24-bit one on a slow link) is kept row by row. A row that would
+// exceed its share plus what earlier rows saved is sent with less horizontal detail: blocks of 4, then 8, then 16 pixels
+// in one color. The GPU does this in three steps: every row is sized at all four detail levels in parallel, one thread
+// then walks the rows in order and picks each row's level, and the rows are coded at those levels and packed as above.
+// Rows are the pieces here, so the budget is exact. Any width works.
+"constant uint rn[4]={0,4,2,6};\n"
+"inline uint pix(texture2d<float,access::read> t, uint x, uint y, constant P& c, constant R& r){\n"
+"  uint3 v=px(t,uint2(x,y),c);\n"
+"  if(r.unit==2){ if(c.mask) v=min(v+rn[y&3],uint3(255)); return ((v.x>>3)<<10)|((v.y>>3)<<5)|(v.z>>3); }\n"
+"  return v.z|(v.y<<8)|((v.x&0xfe)<<16); }\n"
+// the value every pixel of an aligned block of b has once the rows have been averaged in blocks of 4, then 8, then 16
+// (each pass averages the previous result; a block cut short by the end of the row averages what is there)
+"inline uint blockv(texture2d<float,access::read> t, uint x0, uint y, uint b, uint e, constant P& c, constant R& r){\n"
+"  uint ch[3][16]; bool s=r.unit==2;\n"
+"  for(uint i=0;i<e;i++){ uint p=pix(t,x0+i,y,c,r); ch[0][i]=s?p>>10:p&255; ch[1][i]=s?(p>>5)&31:(p>>8)&255; ch[2][i]=s?p&31:(p>>16)&255; }\n"
+"  for(uint pass=4;pass<=b;pass<<=1) for(uint xs=0;xs<e;xs+=pass){ uint ee=min(pass,e-xs);\n"
+"    for(uint q=0;q<3;q++){ uint sum=0; for(uint i=0;i<ee;i++) sum+=ch[q][xs+i]; uint a=sum/ee; if(!s&&q==2) a&=0xfe; for(uint i=0;i<ee;i++) ch[q][xs+i]=a; } }\n"
+"  return s?((ch[0][0]<<10)|(ch[1][0]<<5)|ch[2][0]):(ch[0][0]|(ch[1][0]<<8)|(ch[2][0]<<16)); }\n"
+"inline uint emitr(device uchar* o, uint n, uint p, uint len, uint unit){\n"
+"  if(unit==2){ uint v=p|0x8000; o[n*2]=v&0xff; o[n*2+1]=v>>8; n++; len--; if(len){ o[n*2]=len&0xff; o[n*2+1]=len>>8; n++; } return n; }\n"
+"  o[n*3]=p&0xff; o[n*3+1]=(p>>8)&0xff; o[n*3+2]=((p>>17)&0x7f)|0x80; n++; len--;\n"
+"  if(len){ o[n*3]=len&0xff; o[n*3+1]=(len>>8)&0xff; o[n*3+2]=(len>>16)&0x7f; n++; }\n"
+"  return n; }\n"
+// codes one row at block size b (0 = none); o == null only counts the units
+"inline uint rowc(texture2d<float,access::read> t, uint y, uint b, constant P& c, constant R& r, device uchar* o, bool last){\n"
+"  uint n=0, first=0, prev=0, run=0; bool w=o!=nullptr;\n"
+"  for(uint x=0;x<r.w;){\n"
+"    uint e=b?min(b,r.w-x):1u, pv=b?blockv(t,x,y,b,e,c,r):pix(t,x,y,c,r);\n"
+"    for(uint k=0;k<e;k++){\n"
+"      if(run && !((pv^first)&r.M) && !(pv!=first && pv==prev)){ prev=pv; run++; continue; }\n"
+"      if(run){ if(w) n=emitr(o,n,first,run,r.unit); else n+=run>1?2:1; }\n"
+"      first=pv; run=1; prev=pv; }\n"
+"    x+=e; }\n"
+"  if(last && run>=2){ if(w){ n=emitr(o,n,first,run-1,r.unit); n=emitr(o,n,first,1,r.unit); } else n+=(run>2?2:1)+1; }\n"
+"  else { if(w) n=emitr(o,n,first,run,r.unit); else n+=run>1?2:1; }\n"
+"  return n; }\n"
+"kernel void rowsize(texture2d<float,access::read> t[[texture(0)]], device uint* sizes[[buffer(0)]], constant P& c[[buffer(1)]], constant R& r[[buffer(2)]], uint g[[thread_position_in_grid]]){\n"
+"  if(g>=r.h*4) return; uint l=g&3; sizes[g]=rowc(t,g>>2,l?(2u<<l):0u,c,r,nullptr,false); }\n"
+"kernel void rowlevel(device const uint* sizes[[buffer(0)]], device uint* lvl[[buffer(1)]], constant R& r[[buffer(2)]], uint g[[thread_position_in_grid]]){\n"
+"  if(g!=0) return; int credit=int(r.cap/4), u=int(r.unit);\n"
+"  for(uint y=0;y<r.h;y++){ uint l=0;\n"
+"    if(r.cap){ int sz=int(sizes[y*4]); while(l<3 && sz*u>credit){ l++; sz=int(sizes[y*4+l]); } credit+=int(r.share)-sz*u; if(credit>int(r.cap/4)) credit=int(r.cap/4); }\n"
+"    lvl[y]=l; } }\n"
+"kernel void rowenc(texture2d<float,access::read> t[[texture(0)]], device uchar* scr[[buffer(0)]], device uint* cnt[[buffer(1)]], device const uint* lvl[[buffer(2)]], constant P& c[[buffer(3)]], constant R& r[[buffer(4)]], uint g[[thread_position_in_grid]]){\n"
+"  if(g>=r.h) return; uint l=lvl[g]; cnt[g]=rowc(t,g,l?(2u<<l):0u,c,r,scr+(ulong)g*r.S*r.unit,g==r.h-1); }\n";
 #define RLE_PIECE 1024
-void fl_set_gpu(int on) { gpu_wanted = on; }
+#define RLE_ROW 2048            // a whole row is one piece when there is a budget (it works row by row)
 static id<MTLBuffer> set_gbuf[NSET][NBUF];
-static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565, grle[4];
-static id<MTLBuffer> g_scr, g_cnt, g_off, g_tot;       // compressed 24-bit: piece output, piece sizes, piece offsets, total
+static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565, grle[4], grow[3];
+static id<MTLBuffer> g_scr, g_cnt, g_off, g_tot, g_sizes, g_lvl;       // compressed 24-bit: piece output, piece sizes, piece offsets, total
 static CVMetalTextureCacheRef gtc; static id<MTLBuffer> gbuf[NBUF];
 static void gpu_teardown(void) {
     for (int i = 0; i < NBUF; i++) { gbuf[i] = nil; for (int k = 0; k < NSET; k++) set_gbuf[k][i] = nil; }
     if (gtc) { CFRelease(gtc); gtc = NULL; }
     gq = nil; gp24 = gp565 = nil; gdev = nil; gpu_on = 0;
     for (int k = 0; k < 4; k++) grle[k] = nil;
-    g_scr = g_cnt = g_off = g_tot = nil;
+    for (int k = 0; k < 3; k++) grow[k] = nil;
+    g_scr = g_cnt = g_off = g_tot = g_sizes = g_lvl = nil;
 }
 static int gpu_setup(void) {
     gdev = MTLCreateSystemDefaultDevice(); if (!gdev) return 0;
@@ -1066,14 +966,22 @@ static int gpu_setup(void) {
         grle[k] = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:[NSString stringWithFormat:@"rle%d", k + 1]] error:&e];
         if (!grle[k]) return 0;
     }
+    static const char *nrow[3] = {"rowsize", "rowlevel", "rowenc"};
+    for (int k = 0; k < 3; k++) {
+        grow[k] = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:[NSString stringWithUTF8String:nrow[k]]] error:&e];
+        if (!grow[k]) return 0;
+    }
     if (grle[1].maxTotalThreadsPerThreadgroup < 1024) return 0;
     unsigned pieces = ((W + RLE_PIECE - 1) / RLE_PIECE) * H;           // sizes only step down while streaming
-    g_scr = [gdev newBufferWithLength:(size_t)pieces * RLE_PIECE * 3 options:MTLResourceStorageModeShared];
+    size_t scr = (size_t)pieces * RLE_PIECE * 3, scr15 = (size_t)H * RLE_ROW * 3;
+    g_scr = [gdev newBufferWithLength:scr > scr15 ? scr : scr15 options:MTLResourceStorageModeShared];
+    g_sizes = [gdev newBufferWithLength:(size_t)H * 16 options:MTLResourceStorageModeShared];
+    g_lvl = [gdev newBufferWithLength:(size_t)H * 4 options:MTLResourceStorageModeShared];
     g_cnt = [gdev newBufferWithLength:pieces * 4 options:MTLResourceStorageModeShared];
     g_off = [gdev newBufferWithLength:pieces * 4 options:MTLResourceStorageModeShared];
     g_tot = [gdev newBufferWithLength:16 options:MTLResourceStorageModeShared];
     gq = [gdev newCommandQueue];
-    if (!g_scr || !g_cnt || !g_off || !g_tot || !gp24 || !gp565 || !gq || CVMetalTextureCacheCreate(NULL, NULL, gdev, NULL, &gtc)) return 0;
+    if (!g_scr || !g_sizes || !g_lvl || !g_cnt || !g_off || !g_tot || !gp24 || !gp565 || !gq || CVMetalTextureCacheCreate(NULL, NULL, gdev, NULL, &gtc)) return 0;
     size_t len = ((io_on ? (size_t)frame_bytes : (size_t)W * H * 3 + 16) + 16383) & ~(size_t)16383;
     for (int i = 0; i < NBUF; i++) {
         gbuf[i] = [gdev newBufferWithBytesNoCopy:bufs[i] length:len options:MTLResourceStorageModeShared deallocator:nil];
@@ -1086,7 +994,7 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
         CVMetalTextureRef ct = NULL;
         if (CVMetalTextureCacheCreateTextureFromImage(NULL, gtc, pb, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0, &ct) || !ct) return 0;
         id<MTLTexture> tx = CVMetalTextureGetTexture(ct);
-        struct { uint32_t w, h, pad0, pad1; uint32_t t[4]; uint32_t mask, pad2[3]; } P = { W, H, 0, 0, { tint_on ? tint_r : 256u, tint_on ? tint_g : 256u, tint_on ? tint_b : 256u, 0 }, 0, {0, 0, 0} };
+        struct { uint32_t w, h, pad0, pad1; uint32_t t[4]; uint32_t mask, pad2[3]; } P = { W, H, 0, 0, { tint_on ? tint_r : 256u, tint_on ? tint_g : 256u, tint_on ? tint_b : 256u, 0 }, (uint32_t)dither, {0, 0, 0} };
         id<MTLCommandBuffer> cb = [gq commandBuffer];
         id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
         [en setTexture:tx atIndex:0]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBytes:&P length:sizeof P atIndex:1];
@@ -1108,7 +1016,7 @@ static unsigned gpu_encode24(CVPixelBufferRef pb, int idx) {
         struct { uint32_t w, h, pad0, pad1; uint32_t t[4]; uint32_t mask, pad2[3]; } P = { W, H, 0, 0, { tint_on ? tint_r : 256u, tint_on ? tint_g : 256u, tint_on ? tint_b : 256u, 0 }, 0, {0, 0, 0} };
         unsigned per = (W + RLE_PIECE - 1) / RLE_PIECE, n = per * H;
         uint32_t ch = (0xffu << tol_bits) & 0xff;
-        struct { uint32_t w, h, S, per, nseg, M; } R = { W, H, RLE_PIECE, per, n, ch | ch << 8 | ch << 16 };
+        struct { uint32_t w, h, S, per, nseg, M, unit, cap, share; } R = { W, H, RLE_PIECE, per, n, ch | ch << 8 | ch << 16, 3, 0, 0 };
         id<MTLCommandBuffer> cb = [gq commandBuffer];
         id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
         [en setComputePipelineState:grle[0]]; [en setTexture:tx atIndex:0]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1];
@@ -1118,12 +1026,46 @@ static unsigned gpu_encode24(CVPixelBufferRef pb, int idx) {
         [en dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
         [en setComputePipelineState:grle[2]]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1]; [en setBuffer:g_off offset:0 atIndex:2]; [en setBuffer:gbuf[idx] offset:0 atIndex:3]; [en setBytes:&R length:sizeof R atIndex:4];
         [en dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [en setComputePipelineState:grle[3]]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBuffer:g_tot offset:0 atIndex:1];
+        [en setComputePipelineState:grle[3]]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBuffer:g_tot offset:0 atIndex:1]; [en setBytes:&R length:sizeof R atIndex:2];
         [en dispatchThreads:MTLSizeMake(((size_t)W * H * 3 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
         CFRelease(ct);
         if (cb.error) return 0;
         return (((uint32_t *)g_tot.contents)[0] * 3 + 7) / 8 * 8;
+    }
+}
+
+// Compressed frames with the per-frame byte budget (unit 2 = the 15-bit format, 3 = compressed 24-bit), all on the GPU, into
+// gbuf[idx]. Returns the stream length in bytes, 0 if it failed.
+static unsigned gpu_encode_rows(CVPixelBufferRef pb, int idx, unsigned unit) {
+    @autoreleasepool {
+        CVMetalTextureRef ct = NULL;
+        if (CVMetalTextureCacheCreateTextureFromImage(NULL, gtc, pb, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0, &ct) || !ct) return 0;
+        id<MTLTexture> tx = CVMetalTextureGetTexture(ct);
+        struct { uint32_t w, h, pad0, pad1; uint32_t t[4]; uint32_t mask, pad2[3]; } P = { W, H, 0, 0, { tint_on ? tint_r : 256u, tint_on ? tint_g : 256u, tint_on ? tint_b : 256u, 0 }, (uint32_t)(unit == 2 ? row_dither : 0), {0, 0, 0} };
+        uint32_t ch = (0xffu << tol_bits) & 0xff;
+        struct { uint32_t w, h, S, per, nseg, M, unit, cap, share; } R = { W, H, RLE_ROW, 1, H, unit == 2 ? (uint32_t)match_mask[level] : (ch | ch << 8 | ch << 16), unit, row_cap, row_cap / H };
+        id<MTLCommandBuffer> cb = [gq commandBuffer];
+        id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+        [en setComputePipelineState:grow[0]]; [en setTexture:tx atIndex:0]; [en setBuffer:g_sizes offset:0 atIndex:0]; [en setBytes:&P length:sizeof P atIndex:1]; [en setBytes:&R length:sizeof R atIndex:2];
+        [en dispatchThreads:MTLSizeMake((size_t)H * 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [en setComputePipelineState:grow[1]]; [en setBuffer:g_sizes offset:0 atIndex:0]; [en setBuffer:g_lvl offset:0 atIndex:1]; [en setBytes:&R length:sizeof R atIndex:2];
+        [en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [en setComputePipelineState:grow[2]]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1]; [en setBuffer:g_lvl offset:0 atIndex:2]; [en setBytes:&P length:sizeof P atIndex:3]; [en setBytes:&R length:sizeof R atIndex:4];
+        [en dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [en setComputePipelineState:grle[1]]; [en setBuffer:g_cnt offset:0 atIndex:0]; [en setBuffer:g_off offset:0 atIndex:1]; [en setBuffer:g_tot offset:0 atIndex:2]; [en setBytes:&R length:sizeof R atIndex:3];
+        [en dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        [en setComputePipelineState:grle[2]]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1]; [en setBuffer:g_off offset:0 atIndex:2]; [en setBuffer:gbuf[idx] offset:0 atIndex:3]; [en setBytes:&R length:sizeof R atIndex:4];
+        [en dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [en setComputePipelineState:grle[3]]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBuffer:g_tot offset:0 atIndex:1]; [en setBytes:&R length:sizeof R atIndex:2];
+        [en dispatchThreads:MTLSizeMake(((size_t)W * H * unit + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        CFRelease(ct);
+        if (cb.error) return 0;
+        unsigned size = (((uint32_t *)g_tot.contents)[0] * unit + 7) / 8 * 8;
+        if (unit == 2 && size > size_high && level < 3) level++;                      // as encode(): the next frames get a coarser or finer match
+        else if (unit == 2 && size < size_low && level > 0) level--;
+        return size;
     }
 }
 
@@ -1151,32 +1093,23 @@ static void emit_frame(CVPixelBufferRef pb);
 }
 @end
 // Convert or compress a captured picture into a free buffer and make it the next one sent. Capture queue only.
+static int gpu_fails;
 static void emit_frame(CVPixelBufferRef pb) {
     int idx = -1;
     pthread_mutex_lock(&mu);
     for (int i = 0; i < NBUF; i++) if (i != latest && users[i] == 0) { idx = i; break; }
     pthread_mutex_unlock(&mu);
     if (idx < 0) return;
-    if (gpu_on && (!compressed || (comp24 && !row_cap))) {
-        uint64_t g0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        unsigned len = compressed ? gpu_encode24(pb, idx) : gpu_convert(pb, idx) ? frame_bytes : 0;
-        if (len) {
-            buflen[idx] = len; last_size = len;
-            uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt;
-            buf_t[idx] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); buf_sent[idx] = 0;
-            pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
-            return;
-        }
-        static int warned; if (!warned++) { printf("GPU conversion failed; using the CPU\n"); fflush(stdout); }
+    uint64_t g0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    unsigned len = comp24 ? (row_cap ? gpu_encode_rows(pb, idx, 3) : gpu_encode24(pb, idx)) : compressed ? gpu_encode_rows(pb, idx, 2) : gpu_convert(pb, idx) ? frame_bytes : 0;
+    if (!len) {                                             // skip the frame; the last one stays on screen. A run of failures restarts the stream.
+        if (!gpu_fails++) { printf("GPU failed on a frame\n"); fflush(stdout); }
+        if (gpu_fails > 120) cap_dead = 1;
+        return;
     }
-    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (comp24) buflen[idx] = encode24(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
-    else if (compressed) buflen[idx] = encode(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]);
-    else { convert(CVPixelBufferGetBaseAddress(pb), CVPixelBufferGetBytesPerRow(pb), bufs[idx]); buflen[idx] = frame_bytes; }
-    last_size = buflen[idx];
-    { uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt; }
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    gpu_fails = 0;
+    buflen[idx] = len; last_size = len;
+    uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt;
     buf_t[idx] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); buf_sent[idx] = 0;
     pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
 }
@@ -1451,7 +1384,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     size_high = usb2 ? 560000u : 2000000u; size_low = usb2 ? 448000u : 900000u;   // a USB 2 link carries about 576 KB per frame at 60 Hz
     row_cap = usb2 ? 520000u : 0;
     if (depth_fixed) printf("fixed queue depth: %d frames in flight\n", depth_fixed);
-    bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER; init_dither();
+    bpp = format == FL_RGB888 ? 3 : 2; dither = format == FL_RGB565_DITHER;
     level = 0;
     struct pll nominal; uint32_t c0 = 0;
     if (pll_calc(MIN_PIX * PREC, &nominal, &c0) >= PPM_MAX) FAIL("clock calculation failed");
@@ -1468,7 +1401,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
     printf("pixel stream through %s\n", io_on ? "IOUSBHost (mapped buffers)" : "libusb");
     chip_n = chip_printed = 0; chip_total = 0;
-    hide_drive();
+    drive_checked = 0;
 
     fl_upd(R_RST, 1u << 15, 1u << 15); usleep(10000);
     set_pll(&nominal);
@@ -1541,12 +1474,10 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         }
     }
     if (weak_give_up != FL_GIVE_UP_COLOR) out_ok[OUT_16] = 0;
-    gpu_on = gpu_wanted && (comp24 ? !row_cap : !compressed && (bpp == 3 || (bpp == 2 && dither)));
-    if (gpu_on) {
-        if (gpu_setup()) printf("GPU conversion on (%s)\n", comp24 ? "compressed 24-bit" : bpp == 3 ? "24-bit" : "16-bit dithered");
-        else { gpu_teardown(); printf("GPU setup failed; using the CPU\n"); }
-        fflush(stdout);
-    }
+    if (!gpu_setup()) FAIL("a working GPU (Metal) is needed");
+    gpu_on = 1;
+    printf("GPU conversion on (%s)\n", comp24 ? "compressed 24-bit" : compressed ? "compressed 15-bit" : bpp == 3 ? "24-bit" : dither ? "16-bit dithered" : "16-bit");
+    fflush(stdout);
     for (int k = SET_720; gpu_on && fb_possible && k < NSET; k++) {
         if (!set_bufs[k][0]) continue;
         int o = k == SET_720 ? OUT_720 : OUT_16;
@@ -1884,6 +1815,7 @@ int fl_tick(void) {
         if (st & 1) mon_seen = 1;
         else if (mon_seen) { printf("monitor unplugged from the adapter\n"); fflush(stdout); return -4; }
     }
+    if (!drive_checked && frames_done > 180) hide_drive();      // about three seconds of picture
     if (frames_done != tk_last) {
         if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
         tk_last = frames_done; tk_stalled = 0; tk_attempts = 0;

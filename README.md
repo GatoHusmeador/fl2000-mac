@@ -8,8 +8,14 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Current release: [0.4.8](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
+> **Current release: [0.4.9](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
 > Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
+
+## New in 0.4.9
+
+- **All picture work is on the GPU.** Every format (24-bit, 16-bit, 16-bit dithered, compressed 24-bit and the compressed 15-bit one USB 2.0 uses) is now converted and compressed by Metal compute shaders; the CPU only hands finished frames to USB. Measured on one adapter: compressed 24-bit went from about 21% to about 5% of a core, the USB 2.0 format from about 12% to about 5%. The GPU is about 10% busy on average while doing it. A Mac without a working Metal GPU now says so instead of falling back.
+- **USB 2.0 start-up:** the installer drive is only ejected when it is mounted, and not until the picture has been running a few seconds. Ejecting at the very start could kill the pixel stream on USB 2.0 (#50).
+- The hidden `gpu` override is gone, since there is no CPU path to switch to.
 
 ## New in 0.4.8
 
@@ -18,7 +24,7 @@ No kext or DriverKit extension, no reduced security needed.
 - **Update popup:** once a day the app asks about a newer release (see [Updates](#updates)).
 - **No removable-volume prompt:** the adapter's installer drive is ejected without reading it, and the display does not wait for the eject.
 
-0.4.8 is being run as a long stability test before further changes. Unlock after a long sleep and the prompt fix have had little real-world use.
+0.4.8 was run as a long stability test before 0.4.9. Unlock after a long sleep and the prompt fix have had little real-world use.
 
 ## Install
 
@@ -101,7 +107,7 @@ Arrange the display in System Settings > Displays like any other monitor.
 Hidden overrides for troubleshooting (`defaults write com.gatohusmeador.fl2000display ...`): `format` (0 compressed,
 1 16-bit dithered, 2 16-bit, 3 24-bit raw, 4 compressed 24-bit experimental, 5 auto), `deepbuf` (true = always the
 deep queue, false = always the short queue with about 30 ms less delay but more flicker risk; unset = adaptive),
-`gpu` (false = convert on the CPU instead of the GPU) and `chunks` (split each frame into N USB transfers, experimental).
+and `chunks` (split each frame into N USB transfers, experimental).
 
 ## Command line
 
@@ -125,10 +131,11 @@ settings are in the section above.
 2. Reads the monitor's EDID through the adapter and creates a virtual display with the private `CGVirtualDisplay` API,
    carrying the monitor's identity, and forces it to the chosen resolution.
 3. Captures it with ScreenCaptureKit, converts the frames and streams them over the adapter's bulk endpoint. The raw
-   formats (24-bit, 16-bit dithered) are packed, dithered, tinted and byte-swapped by a **Metal compute shader** reading
-   the captured surface without a copy (output is byte-identical to the CPU path, about half the CPU use). The compressed
-   formats use NEON on the CPU, except compressed 24-bit (the weak-link **Compressed** choice), which the GPU compresses in pieces
-   of 1,024 pixels per row (frames come out under 1% larger; in our test the app's CPU use fell from about 21% to about 5% of a core).
+   formats (24-bit, 16-bit, 16-bit dithered) are packed, dithered, tinted and byte-swapped by a **Metal compute shader**
+   reading the captured surface without a copy. The compressed formats are compressed on the GPU too: compressed 24-bit in
+   pieces of 1,024 pixels per row (frames come out under 1% larger), the 15-bit format and any compressed frame with a byte
+   budget row by row, so the budget stays exact. `make gpu-test` checks the GPU output against the old CPU encoders (kept in
+   `tools/gpucomp_test.m`): raw formats byte for byte, compressed ones by decoding the stream.
 4. Keeps two to six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a
    visible flicker. The queue is **adaptive**: it deepens at once after a late frame and relaxes after 90 quiet seconds.
    Every late frame is logged with whether the queue was full (bus-side) or had run dry (our side).
@@ -154,8 +161,11 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Long runs of 0.4.2 and 0.4.3 on the Dell with raw 24-bit: the app's 5-minute summaries reported no stalls.
 - Weak USB 3 link (0.4.7, one marginal path): each choice stepped down and held its picture; a 20 minute compressed run
   had four brief freezes. Not yet checked on a fast link that nothing steps down when it should not.
-- Compressed 24-bit on the GPU (not yet released), one USB 3 link, moving test picture: CPU 20.9% to 5.3% of a core, same
-  latency, no new stalls; the picture looked right. The 15-bit format used on USB 2.0 still compresses on the CPU (#48).
+- All formats on the GPU (0.4.9), one adapter, moving test picture, 60 s runs: compressed 24-bit on USB 3 CPU 20.9% to
+  4.9% of a core (a 5 minute run: 2 stalls in the first minute, none after; GPU about 10% busy, peak 27%); raw 24-bit and
+  16-bit dithered about 3%; the compressed 15-bit format on USB 2.0 about 12% to 5.1%, three starts in a row without a
+  stall. Same latency; the TV picture looked right in each. Plain 16-bit was only checked against the old CPU output
+  without an adapter.
 - USB 2.0 (0.4.7): eight starts at 720p and 800x600 with no stall.
 - 0.4.8: HDMI cable unplug and replug, TV standby, and starting with no cable, on a TV. Unlock after sleep was only
   simulated. The update popup offered and installed a newer release once.

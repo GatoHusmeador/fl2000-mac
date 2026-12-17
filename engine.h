@@ -32,7 +32,6 @@ void fl_latency_stats(double *avg_ms, double *max_ms, unsigned long *n);   // ca
 void fl_set_iousb(int on);
 
 // 1 = convert the raw formats (24-bit, 16-bit dithered) on the GPU. Takes effect at the next fl_start().
-void fl_set_gpu(int on);
 
 // Optional experiment: send each frame as n back-to-back bulk transfers (1 = one transfer). Takes effect at the next fl_start().
 void fl_set_chunks(int n);

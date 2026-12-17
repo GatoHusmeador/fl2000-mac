@@ -448,7 +448,6 @@ static void failAlert(NSString *what, NSString *why) {
     char err[256] = "";
     NSInteger c = [self color];
     fl_set_buffering([self.d objectForKey:@"deepbuf"] ? (int)[self.d boolForKey:@"deepbuf"] : 2);   // default: adaptive
-    fl_set_gpu([self.d objectForKey:@"gpu"] ? [self.d boolForKey:@"gpu"] : YES);   // raw formats are converted on the GPU unless `gpu` is set to false
     fl_set_iousb([self.d objectForKey:@"iousb"] ? [self.d boolForKey:@"iousb"] : YES);   // raw frames go through IOUSBHost unless `iousb` is set to false
     fl_set_chunks((int)[self.d integerForKey:@"chunks"]);
     fl_set_libusb_rt([self.d objectForKey:@"libusbrt"] ? [self.d boolForKey:@"libusbrt"] : YES);   // libusb's own thread runs real-time unless `libusbrt` is false
