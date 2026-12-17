@@ -115,9 +115,10 @@ static void hide_drive(void) {
     if (!disk) return;                                       // not there
     NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = @[@"eject", disk];
     t.standardOutput = [NSPipe pipe]; t.standardError = [NSPipe pipe];
-    BOOL ok = [t launchAndReturnError:nil];
-    if (ok) { [t waitUntilExit]; ok = !t.terminationStatus; }
-    printf("adapter's installer drive: %s\n", ok ? "ejected" : "could not eject"); fflush(stdout);
+    t.terminationHandler = ^(NSTask *done) {                 // not waited for: macOS has taken over a minute to give up (#21)
+        printf("adapter's installer drive: %s\n", done.terminationStatus ? "could not eject" : "ejected"); fflush(stdout);
+    };
+    if (![t launchAndReturnError:nil]) { printf("adapter's installer drive: could not eject\n"); fflush(stdout); }
 }
 
 // ---------------- EDID: the monitor's identity block, read through the adapter ----------------
