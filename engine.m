@@ -29,6 +29,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <IOUSBHost/IOUSBHost.h>
+#import <IOKit/IOKitLib.h>
 
 static int verbose = 0;
 static int io_err = 0;                 // set on any failed register access
@@ -90,20 +91,33 @@ static uint32_t i2c_dword(int read, unsigned off, uint32_t data) {
     if (!(st & SC_DONE) || (st & SC_STATUS)) { fprintf(stderr, "i2c off 0x%02x failed, status 0x%08x\n", off, st); io_err = 1; return 0; }
     return read ? fl_rd(R_I2C_RD) : 0;
 }
-// The adapter carries a small USB drive with its installers. macOS mounts it, so eject it.
-static NSData *run_tool(NSArray *args) {
-    NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = args;
-    NSPipe *p = [NSPipe pipe]; t.standardOutput = p; t.standardError = [NSPipe pipe];
-    if (![t launchAndReturnError:nil]) return nil;
-    NSData *d = [p.fileHandleForReading readDataToEndOfFile]; [t waitUntilExit];
-    return t.terminationStatus ? nil : d;
+// The adapter carries a small USB drive with its installers. macOS mounts it, so eject it. It is found through the USB
+// registry, never through its mounted folder: looking at files there makes macOS ask the user for access (#21).
+static NSString *installer_disk(void) {                     // e.g. "disk4", or nil
+    CFMutableDictionaryRef match = IOServiceMatching("IOMedia");
+    CFDictionarySetValue(match, CFSTR("Whole"), kCFBooleanTrue);
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it)) return nil;    // consumes match
+    NSString *found = nil;
+    for (io_service_t m; !found && (m = IOIteratorNext(it)); IOObjectRelease(m)) {
+        const IOOptionBits up = kIORegistryIterateRecursively | kIORegistryIterateParents;
+        NSNumber *vid = CFBridgingRelease(IORegistryEntrySearchCFProperty(m, kIOServicePlane, CFSTR("idVendor"), NULL, up));
+        NSNumber *pid = CFBridgingRelease(IORegistryEntrySearchCFProperty(m, kIOServicePlane, CFSTR("idProduct"), NULL, up));
+        NSNumber *size = CFBridgingRelease(IORegistryEntryCreateCFProperty(m, CFSTR("Size"), NULL, 0));
+        if (vid.unsignedIntValue == 0x1d5c && pid.unsignedIntValue == 0x2000 && size.unsignedLongLongValue <= (32ull << 20))
+            found = CFBridgingRelease(IORegistryEntryCreateCFProperty(m, CFSTR("BSD Name"), NULL, 0));
+    }
+    IOObjectRelease(it);
+    return found;
 }
 static void hide_drive(void) {
-    NSData *d = run_tool(@[@"info", @"-plist", @"/Volumes/DRIVER"]);
-    if (!d) return;                                          // not mounted
-    NSDictionary *i = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:nil];
-    if (![i[@"BusProtocol"] isEqual:@"USB"] || [i[@"TotalSize"] unsignedLongLongValue] > (32ull << 20) || !i[@"DeviceIdentifier"]) return;
-    printf("adapter's installer drive: %s\n", run_tool(@[@"eject", i[@"DeviceIdentifier"]]) ? "ejected" : "could not eject"); fflush(stdout);
+    NSString *disk = installer_disk();
+    if (!disk) return;                                       // not there
+    NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = @[@"eject", disk];
+    t.standardOutput = [NSPipe pipe]; t.standardError = [NSPipe pipe];
+    BOOL ok = [t launchAndReturnError:nil];
+    if (ok) { [t waitUntilExit]; ok = !t.terminationStatus; }
+    printf("adapter's installer drive: %s\n", ok ? "ejected" : "could not eject"); fflush(stdout);
 }
 
 // ---------------- EDID: the monitor's identity block, read through the adapter ----------------
