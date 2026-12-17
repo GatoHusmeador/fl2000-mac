@@ -986,8 +986,11 @@ static unsigned encode24(const uint8_t *src, size_t stride, uint8_t *dst) {
     return finish_stream24(dst, n);
 }
 
-// ---------------- GPU conversion for the raw formats (Metal) ----------------
+// ---------------- GPU conversion and compression (Metal) ----------------
 // Reads the captured IOSurface as a texture (no copy) and writes the wire format straight into the buffer USB sends from.
+// Compressed 24-bit is made the same way as encode24(), in four steps: every piece of a row (RLE_PIECE pixels) is
+// run-length coded on its own, the piece sizes are added up, the pieces are packed one after another, and the stream is
+// padded and its dwords swapped. A run never crosses a piece, which costs well under 1% in size.
 static NSString *gpu_src = @
 "#include <metal_stdlib>\n using namespace metal;\n"
 "struct P { uint w, h; uint3 tint; uint mask; };\n"
@@ -1005,17 +1008,52 @@ static NSString *gpu_src = @
 "  uint p0=gid*4; if(p0>=c.w*c.h) return; uint y=p0/c.w, x=p0%c.w; ushort u[4];\n"
 "  for(uint i=0;i<4;i++){ uint3 v=px(t,uint2(x+i,y),c); uint n=bm[(y&3)*4+((x+i)&3)]; uint r=min(v.x+n/2,255u), g=min(v.y+n/4,255u), bb=min(v.z+n/2,255u);\n"
 "    u[i]=((r&0xf8)<<8)|((g&0xfc)<<3)|(bb>>3); }\n"
-"  uint base=gid*4; o[base]=u[2];o[base+1]=u[3];o[base+2]=u[0];o[base+3]=u[1]; }\n";
+"  uint base=gid*4; o[base]=u[2];o[base+1]=u[3];o[base+2]=u[0];o[base+3]=u[1]; }\n"
+"struct R { uint w, h, S, per_row, nseg, M; };\n"
+"inline uint emitu(device uchar* o, uint n, uint p, uint len){\n"
+"  o[n*3]=p&0xff; o[n*3+1]=(p>>8)&0xff; o[n*3+2]=((p>>17)&0x7f)|0x80; n++; len--;\n"
+"  if(len){ o[n*3]=len&0xff; o[n*3+1]=(len>>8)&0xff; o[n*3+2]=(len>>16)&0x7f; n++; }\n"
+"  return n; }\n"
+// 1: one thread per piece. Same rules as encode24(): pixels equal under a mask join a run, unless the pixel repeats the one
+// before it while differing from the run's first (a new flat colour starting).
+"kernel void rle1(texture2d<float,access::read> t[[texture(0)]], device uchar* scr[[buffer(0)]], device uint* cnt[[buffer(1)]], constant P& c[[buffer(2)]], constant R& r[[buffer(3)]], uint g[[thread_position_in_grid]]){\n"
+"  if(g>=r.nseg) return;\n"
+"  uint row=g/r.per_row, x0=(g%r.per_row)*r.S, x1=min(x0+r.S,r.w);\n"
+"  device uchar* o=scr+(ulong)g*r.S*3; uint n=0, first=0, prev=0, run=0;\n"
+"  for(uint x=x0;x<x1;x++){\n"
+"    uint3 v=px(t,uint2(x,row),c); uint p=v.z|(v.y<<8)|((v.x&0xfe)<<16);\n"
+"    if(run && !((p^first)&r.M) && !(p!=first && p==prev)){ prev=p; run++; continue; }\n"
+"    if(run) n=emitu(o,n,first,run);\n"
+"    first=p; run=1; prev=p; }\n"
+// the stream has to end on a literal pixel
+"  if(g==r.nseg-1 && run>=2){ n=emitu(o,n,first,run-1); n=emitu(o,n,first,1); } else n=emitu(o,n,first,run);\n"
+"  cnt[g]=n; }\n"
+// 2: running total of the piece sizes, in one threadgroup of 1024
+"kernel void rle2(device const uint* cnt[[buffer(0)]], device uint* off[[buffer(1)]], device uint* total[[buffer(2)]], constant R& r[[buffer(3)]], uint tid[[thread_position_in_threadgroup]]){\n"
+"  threadgroup uint part[1024]; uint chunk=(r.nseg+1023)/1024, lo=tid*chunk, hi=min(lo+chunk,r.nseg), s=0;\n"
+"  for(uint i=lo;i<hi;i++) s+=cnt[i]; part[tid]=s; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  for(uint d=1;d<1024;d<<=1){ uint v=tid>=d?part[tid-d]:0; threadgroup_barrier(mem_flags::mem_threadgroup); part[tid]+=v; threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
+"  uint base=tid?part[tid-1]:0; for(uint i=lo;i<hi;i++){ off[i]=base; base+=cnt[i]; }\n"
+"  if(tid==1023) total[0]=part[1023]; }\n"
+// 3: pack the pieces
+"kernel void rle3(device const uchar* scr[[buffer(0)]], device const uint* cnt[[buffer(1)]], device const uint* off[[buffer(2)]], device uchar* out[[buffer(3)]], constant R& r[[buffer(4)]], uint g[[thread_position_in_grid]]){\n"
+"  if(g>=r.nseg) return; device const uchar* s=scr+(ulong)g*r.S*3; device uchar* d=out+(ulong)off[g]*3; uint n=cnt[g]*3; for(uint i=0;i<n;i++) d[i]=s[i]; }\n"
+// 4: pad to 8 bytes with 0x80 and swap the two dwords of every 8-byte word
+"kernel void rle4(device uchar* out[[buffer(0)]], device const uint* total[[buffer(1)]], uint g[[thread_position_in_grid]]){\n"
+"  uint bytes=total[0]*3, words=(bytes+7)/8; if(g>=words) return; uchar b[8]; for(uint i=0;i<8;i++){ uint k=g*8+i; b[i]=k<bytes?out[k]:0x80; }\n"
+"  for(uint i=0;i<4;i++){ out[g*8+i]=b[4+i]; out[g*8+4+i]=b[i]; } }\n";
+#define RLE_PIECE 1024
 void fl_set_gpu(int on) { gpu_wanted = on; }
 static id<MTLBuffer> set_gbuf[NSET][NBUF];
-static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565;
+static id<MTLDevice> gdev; static id<MTLCommandQueue> gq; static id<MTLComputePipelineState> gp24, gp565, grle[4];
+static id<MTLBuffer> g_scr, g_cnt, g_off, g_tot;       // compressed 24-bit: piece output, piece sizes, piece offsets, total
 static CVMetalTextureCacheRef gtc; static id<MTLBuffer> gbuf[NBUF];
-static uint8_t *gpu_scratch;
 static void gpu_teardown(void) {
     for (int i = 0; i < NBUF; i++) { gbuf[i] = nil; for (int k = 0; k < NSET; k++) set_gbuf[k][i] = nil; }
     if (gtc) { CFRelease(gtc); gtc = NULL; }
-    gq = nil; gp24 = gp565 = nil; gdev = nil;
-    free(gpu_scratch); gpu_scratch = NULL; gpu_on = 0;
+    gq = nil; gp24 = gp565 = nil; gdev = nil; gpu_on = 0;
+    for (int k = 0; k < 4; k++) grle[k] = nil;
+    g_scr = g_cnt = g_off = g_tot = nil;
 }
 static int gpu_setup(void) {
     gdev = MTLCreateSystemDefaultDevice(); if (!gdev) return 0;
@@ -1024,8 +1062,18 @@ static int gpu_setup(void) {
     if (!lib) { printf("GPU: shader build failed: %s\n", e.localizedDescription.UTF8String); return 0; }
     gp24 = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"raw24"] error:&e];
     gp565 = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"raw565"] error:&e];
+    for (int k = 0; k < 4; k++) {
+        grle[k] = [gdev newComputePipelineStateWithFunction:[lib newFunctionWithName:[NSString stringWithFormat:@"rle%d", k + 1]] error:&e];
+        if (!grle[k]) return 0;
+    }
+    if (grle[1].maxTotalThreadsPerThreadgroup < 1024) return 0;
+    unsigned pieces = ((W + RLE_PIECE - 1) / RLE_PIECE) * H;           // sizes only step down while streaming
+    g_scr = [gdev newBufferWithLength:(size_t)pieces * RLE_PIECE * 3 options:MTLResourceStorageModeShared];
+    g_cnt = [gdev newBufferWithLength:pieces * 4 options:MTLResourceStorageModeShared];
+    g_off = [gdev newBufferWithLength:pieces * 4 options:MTLResourceStorageModeShared];
+    g_tot = [gdev newBufferWithLength:16 options:MTLResourceStorageModeShared];
     gq = [gdev newCommandQueue];
-    if (!gp24 || !gp565 || !gq || CVMetalTextureCacheCreate(NULL, NULL, gdev, NULL, &gtc)) return 0;
+    if (!g_scr || !g_cnt || !g_off || !g_tot || !gp24 || !gp565 || !gq || CVMetalTextureCacheCreate(NULL, NULL, gdev, NULL, &gtc)) return 0;
     size_t len = ((io_on ? (size_t)frame_bytes : (size_t)W * H * 3 + 16) + 16383) & ~(size_t)16383;
     for (int i = 0; i < NBUF; i++) {
         gbuf[i] = [gdev newBufferWithBytesNoCopy:bufs[i] length:len options:MTLResourceStorageModeShared deallocator:nil];
@@ -1048,6 +1096,34 @@ static int gpu_convert(CVPixelBufferRef pb, int idx) {
         int ok = cb.error == nil;
         CFRelease(ct);
         return ok;
+    }
+}
+
+// Compressed 24-bit, all on the GPU, into gbuf[idx]. Returns the stream length in bytes, 0 if it failed.
+static unsigned gpu_encode24(CVPixelBufferRef pb, int idx) {
+    @autoreleasepool {
+        CVMetalTextureRef ct = NULL;
+        if (CVMetalTextureCacheCreateTextureFromImage(NULL, gtc, pb, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0, &ct) || !ct) return 0;
+        id<MTLTexture> tx = CVMetalTextureGetTexture(ct);
+        struct { uint32_t w, h, pad0, pad1; uint32_t t[4]; uint32_t mask, pad2[3]; } P = { W, H, 0, 0, { tint_on ? tint_r : 256u, tint_on ? tint_g : 256u, tint_on ? tint_b : 256u, 0 }, 0, {0, 0, 0} };
+        unsigned per = (W + RLE_PIECE - 1) / RLE_PIECE, n = per * H;
+        uint32_t ch = (0xffu << tol_bits) & 0xff;
+        struct { uint32_t w, h, S, per, nseg, M; } R = { W, H, RLE_PIECE, per, n, ch | ch << 8 | ch << 16 };
+        id<MTLCommandBuffer> cb = [gq commandBuffer];
+        id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+        [en setComputePipelineState:grle[0]]; [en setTexture:tx atIndex:0]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1];
+        [en setBytes:&P length:sizeof P atIndex:2]; [en setBytes:&R length:sizeof R atIndex:3];
+        [en dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [en setComputePipelineState:grle[1]]; [en setBuffer:g_cnt offset:0 atIndex:0]; [en setBuffer:g_off offset:0 atIndex:1]; [en setBuffer:g_tot offset:0 atIndex:2]; [en setBytes:&R length:sizeof R atIndex:3];
+        [en dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        [en setComputePipelineState:grle[2]]; [en setBuffer:g_scr offset:0 atIndex:0]; [en setBuffer:g_cnt offset:0 atIndex:1]; [en setBuffer:g_off offset:0 atIndex:2]; [en setBuffer:gbuf[idx] offset:0 atIndex:3]; [en setBytes:&R length:sizeof R atIndex:4];
+        [en dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [en setComputePipelineState:grle[3]]; [en setBuffer:gbuf[idx] offset:0 atIndex:0]; [en setBuffer:g_tot offset:0 atIndex:1];
+        [en dispatchThreads:MTLSizeMake(((size_t)W * H * 3 + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        CFRelease(ct);
+        if (cb.error) return 0;
+        return (((uint32_t *)g_tot.contents)[0] * 3 + 7) / 8 * 8;
     }
 }
 
@@ -1081,10 +1157,11 @@ static void emit_frame(CVPixelBufferRef pb) {
     for (int i = 0; i < NBUF; i++) if (i != latest && users[i] == 0) { idx = i; break; }
     pthread_mutex_unlock(&mu);
     if (idx < 0) return;
-    if (gpu_on && !compressed) {
+    if (gpu_on && (!compressed || (comp24 && !row_cap))) {
         uint64_t g0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (gpu_convert(pb, idx)) {
-            buflen[idx] = frame_bytes; last_size = frame_bytes;
+        unsigned len = compressed ? gpu_encode24(pb, idx) : gpu_convert(pb, idx) ? frame_bytes : 0;
+        if (len) {
+            buflen[idx] = len; last_size = len;
             uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - g0; enc_ns += dt; enc_n++; if (dt > enc_max) enc_max = dt;
             buf_t[idx] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); buf_sent[idx] = 0;
             pthread_mutex_lock(&mu); latest = idx; pthread_mutex_unlock(&mu);
@@ -1464,9 +1541,9 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         }
     }
     if (weak_give_up != FL_GIVE_UP_COLOR) out_ok[OUT_16] = 0;
-    gpu_on = gpu_wanted && !compressed && (bpp == 3 || (bpp == 2 && dither));
+    gpu_on = gpu_wanted && (comp24 ? !row_cap : !compressed && (bpp == 3 || (bpp == 2 && dither)));
     if (gpu_on) {
-        if (gpu_setup()) printf("GPU conversion on (%s)\n", bpp == 3 ? "24-bit" : "16-bit dithered");
+        if (gpu_setup()) printf("GPU conversion on (%s)\n", comp24 ? "compressed 24-bit" : bpp == 3 ? "24-bit" : "16-bit dithered");
         else { gpu_teardown(); printf("GPU setup failed; using the CPU\n"); }
         fflush(stdout);
     }

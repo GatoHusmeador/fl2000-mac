@@ -118,7 +118,8 @@ settings are in the section above.
 3. Captures it with ScreenCaptureKit, converts the frames and streams them over the adapter's bulk endpoint. The raw
    formats (24-bit, 16-bit dithered) are packed, dithered, tinted and byte-swapped by a **Metal compute shader** reading
    the captured surface without a copy (output is byte-identical to the CPU path, about half the CPU use). The compressed
-   formats use NEON on the CPU.
+   formats use NEON on the CPU, except compressed 24-bit (the weak-link **Compressed** choice), which the GPU compresses in pieces
+   of 1,024 pixels per row (frames come out under 1% larger, and the CPU load falls to about a tenth).
 4. Keeps two to six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a
    visible flicker. The queue is **adaptive**: it deepens at once after a late frame and relaxes after 90 quiet seconds.
    Every late frame is logged with whether the queue was full (bus-side) or had run dry (our side).

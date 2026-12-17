@@ -36,6 +36,13 @@ tools/i2c_id: tools/i2c_id.c
 tools/gpustress: tools/gpustress.m
 	clang -fobjc-arc -O2 $< -framework Metal -framework Foundation -o $@
 
+tools/gpucomp_test: tools/gpucomp_test.m engine.m
+	clang -fobjc-arc -O2 -w $(INC) $< $(LIBS) $(FW) -o $@
+
+# Needs a Mac with a GPU, no adapter: checks the GPU compression against the CPU encoder.
+gpu-test: tools/gpucomp_test
+	tools/gpucomp_test
+
 tools/movewin: tools/movewin.m
 	clang -fobjc-arc -O2 $< -framework Cocoa -o $@
 
@@ -43,7 +50,7 @@ tools/nightshade_status: tools/nightshade_status.m
 	clang -fobjc-arc -O2 $< -framework Foundation -o $@
 
 clean:
-	rm -rf usbdisplay engine.o $(APP) tools/probe tools/i2c_id tools/nightshade_status
+	rm -rf usbdisplay engine.o $(APP) tools/probe tools/i2c_id tools/nightshade_status tools/gpucomp_test
 
 # Quick gate before a release (see TESTING.md): builds with warnings as errors,
 # and refuses test switches in the release code.

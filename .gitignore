@@ -7,3 +7,4 @@ tools/nightshade_status
 *.log
 tools/movewin
 tools/gpustress
+tools/gpucomp_test
