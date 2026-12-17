@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
             for (int tick = 0; tick < secs * 4 && !quit; tick++) {
                 usleep(250000);
                 int r = fl_tick();
-                if (r) { fprintf(stderr, "stopping: %s\n", r == -1 ? "adapter gone or USB failure" : "stream stuck or capture stopped"); break; }
+                if (r) { fprintf(stderr, "stopping: %s\n", r == -4 ? "monitor unplugged" : r == -1 ? "adapter gone or USB failure" : "stream stuck or capture stopped"); break; }
                 if (tick % 20 == 19) {
                     unsigned long sent, cap, errs; int stalls;
                     fl_stats(&sent, &cap, &errs, &stalls);

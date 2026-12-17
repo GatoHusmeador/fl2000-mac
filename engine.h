@@ -43,7 +43,10 @@ const char *fl_requested_mode(void);
 // Bring the adapter up in the given mode ("480p", "720p", "1080p"), create the virtual
 // display and start streaming. Blocks for about 3 seconds.
 // Returns 0 on success; otherwise -1 with a message in err, and everything is cleaned up.
+#define FL_NO_MONITOR (-2)                 // fl_start(): nothing is plugged into the adapter's HDMI port
 int fl_start(const char *mode, enum fl_format format, char *err, size_t errlen);
+// 1 if the adapter reports a monitor on its HDMI port. Only for use while stopped.
+int fl_monitor_present(void);
 
 // What to give up when a USB 3 link cannot carry 1080p60: speed (1080p at 30 Hz, or 40/50 Hz if allowed because the
 // monitor takes them; the default), sharpness (send 720p) or color (1080p in 16-bit). 720p is the safety net for all
@@ -65,7 +68,8 @@ unsigned fl_frame_size(void);
 void fl_stop(void);
 
 // Call every ~250 ms while running. Restarts a stalled stream itself.
-// Returns 0 = healthy, -1 = adapter gone or USB failure, -2 = stuck/capture died (restart needed).
+// Returns 0 = healthy, -1 = adapter gone or USB failure, -2 = stuck/capture died (restart needed),
+// -3 = another resolution was picked in macOS, -4 = the monitor's cable was pulled out of the adapter.
 int fl_tick(void);
 
 // Average and worst time (ms) spent converting or encoding one frame since the last call.
