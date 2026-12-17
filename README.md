@@ -127,7 +127,8 @@ settings are in the section above.
 3. Captures it with ScreenCaptureKit, converts the frames and streams them over the adapter's bulk endpoint. The raw
    formats (24-bit, 16-bit dithered) are packed, dithered, tinted and byte-swapped by a **Metal compute shader** reading
    the captured surface without a copy (output is byte-identical to the CPU path, about half the CPU use). The compressed
-   formats use NEON on the CPU.
+   formats use NEON on the CPU, except compressed 24-bit (the weak-link **Compressed** choice), which the GPU compresses in pieces
+   of 1,024 pixels per row (frames come out under 1% larger; in our test the app's CPU use fell from about 21% to about 5% of a core).
 4. Keeps two to six frames queued from a real-time thread, because the chip has no frame buffer: a late frame is a
    visible flicker. The queue is **adaptive**: it deepens at once after a late frame and relaxes after 90 quiet seconds.
    Every late frame is logged with whether the queue was full (bus-side) or had run dry (our side).
@@ -153,6 +154,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Long runs of 0.4.2 and 0.4.3 on the Dell with raw 24-bit: the app's 5-minute summaries reported no stalls.
 - Weak USB 3 link (0.4.7, one marginal path): each choice stepped down and held its picture; a 20 minute compressed run
   had four brief freezes. Not yet checked on a fast link that nothing steps down when it should not.
+- Compressed 24-bit on the GPU (not yet released), one USB 3 link, moving test picture: CPU 20.9% to 5.3% of a core, same
+  latency, no new stalls; the picture looked right. The 15-bit format used on USB 2.0 still compresses on the CPU (#48).
 - USB 2.0 (0.4.7): eight starts at 720p and 800x600 with no stall.
 - 0.4.8: HDMI cable unplug and replug, TV standby, and starting with no cable, on a TV. Unlock after sleep was only
   simulated. The update popup offered and installed a newer release once.
