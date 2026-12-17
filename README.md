@@ -11,6 +11,15 @@ No kext or DriverKit extension, no reduced security needed.
 > **Current release: [0.4.8](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
 > Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
 
+## New in 0.4.8
+
+- **HDMI cable:** pulling it out of the adapter removes the extra display, so your windows move back; plugging it in brings it back. A TV in standby keeps the display.
+- **After sleep:** unlocking restarts the picture without waiting for macOS to report that it woke, which could take a minute.
+- **Update popup:** once a day the app asks about a newer release (see [Updates](#updates)).
+- **No removable-volume prompt:** the adapter's installer drive is ejected without reading it, and the display does not wait for the eject.
+
+0.4.8 is being run as a long stability test before further changes. Unlock after a long sleep and the prompt fix have had little real-world use.
+
 ## Install
 
 1. Download the zip from the [latest release](https://github.com/GatoHusmeador/fl2000-mac/releases/latest) (Apple Silicon only).
@@ -83,7 +92,7 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 - The display is named and identified from the monitor's own **EDID** (name, size, color primaries), so macOS treats it
   like that monitor and color management matches an identical monitor on another port.
 - **Night Shift and f.lux** tints are applied to the frames (the capture is taken before any tint).
-- The adapter's built-in installer drive is ejected when the app connects.
+- The adapter's built-in installer drive is ejected when the app connects, without reading its files.
 - Menu: status, Enable extra display, HDMI audio, When the connection is weak, Open at login, Show log
   (`~/Library/Logs/FL2000Display.log`, timestamped), Check for Updates, About, Quit.
 
@@ -123,7 +132,8 @@ settings are in the section above.
    visible flicker. The queue is **adaptive**: it deepens at once after a late frame and relaxes after 90 quiet seconds.
    Every late frame is logged with whether the queue was full (bus-side) or had run dry (our side).
 5. Watches for stalls (the stream occasionally stops with no USB error) and restarts it, typically within about 100 ms.
-6. Listens on the chip's interrupt endpoint and logs what it reports.
+6. Listens on the chip's interrupt endpoint. A report only says that something changed; the app then reads the status
+   register to see whether a monitor is still connected. The reports do not help with stalls or weak links.
 
 ### The adapter on Windows
 
@@ -146,8 +156,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - USB 2.0 (0.4.7): eight starts at 720p and 800x600 with no stall.
 - 0.4.8: HDMI cable unplug and replug, TV standby, and starting with no cable, on a TV. Unlock after sleep was only
   simulated. The update popup offered and installed a newer release once.
-- Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. After a deep sleep the extra display can take
-  longer to come back, and it appears only after you unlock.
+- Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. The extra display appears only after you
+  unlock.
 
 ## Known limitations
 
@@ -193,8 +203,10 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Planned
 
-- Work out what the chip's interrupt reports mean (#10).
+- Rules and tests for outside contributions (#45).
 - DDC/CI input switching (#2): blocked, no way found yet through this adapter.
+
+Both are marked **help wanted**.
 
 ## Credits and licence
 
