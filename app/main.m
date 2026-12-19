@@ -20,6 +20,8 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property int ticks, holdoff;                      // holdoff counts 250 ms ticks
 @property BOOL updatePopupOpen;
 @property BOOL sleeping, askedForAccess, noMonitor;
+@property int unlockCheck;                         // tick at which to look for frames after an unlock, 0 = none
+@property unsigned long unlockCaptured;            // captured frames when the screen was unlocked
 @property(copy) NSString *weakLink;
 @property(strong) NSMenu *weakMenu;
 @property(strong) NSMenuItem *weakItem;
@@ -397,10 +399,11 @@ static void failAlert(NSString *what, NSString *why) {
         printf("%s unlock\n", NSDate.date.description.UTF8String);
         if (self.sleeping) { [self endSleep:"unlocked before macOS reported the wake" delay:4]; return; }
         if (self.state != StRunning) return;
-        printf("screen unlocked: restarting the stream\n");
-        fl_stop();
-        self.state = StWaiting; self.holdoff = 1;
-        [self refreshUI];
+        // A stream that started at the lock screen gets no frames until login, but a healthy one must not be disturbed:
+        // restarting it takes the extra display away for about 15 s. Look again in 2 s.
+        unsigned long sent, cap, errs; int stalls;
+        fl_stats(&sent, &cap, &errs, &stalls);
+        self.unlockCaptured = cap; self.unlockCheck = self.ticks + 8;
     });
 }
 
@@ -408,6 +411,18 @@ static void failAlert(NSString *what, NSString *why) {
     self.ticks++;
     if (self.state == StRunning) {
         int r = fl_tick();
+        if (self.unlockCheck && self.ticks >= self.unlockCheck) {
+            self.unlockCheck = 0;
+            unsigned long sent, cap, errs; int stalls;
+            fl_stats(&sent, &cap, &errs, &stalls);
+            if (!r && cap == self.unlockCaptured && cap < 30) {         // no frame since the unlock, and hardly any before it
+                printf("no frames since the unlock: restarting the stream\n");
+                fl_stop();
+                self.state = StWaiting; self.holdoff = 1;
+                [self refreshUI];
+                return;
+            }
+        }
         NSString *w = fl_weak_link() ? [NSString stringWithUTF8String:fl_weak_link()] : nil;
         if (w != self.weakLink && ![w isEqualToString:self.weakLink]) { self.weakLink = w; [self refreshUI]; }
         // No fl_present() poll here: enumerating USB while streaming disturbs the adapter. Unplugging is
@@ -423,6 +438,7 @@ static void failAlert(NSString *what, NSString *why) {
         }
         return;
     }
+    self.unlockCheck = 0;
     if (self.holdoff > 0) { self.holdoff--; return; }
     if (self.sleeping || ![self enabled]) return;
     if (self.state == StDisabled || self.state == StSleeping) self.state = StWaiting;
