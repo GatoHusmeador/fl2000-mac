@@ -50,14 +50,22 @@ tools/nightshade_status: tools/nightshade_status.m
 	clang -fobjc-arc -O2 $< -framework Foundation -o $@
 
 clean:
-	rm -rf usbdisplay engine.o $(APP) tools/probe tools/i2c_id tools/nightshade_status tools/gpucomp_test
+	rm -rf usbdisplay engine.o $(APP) tools/probe tools/i2c_id tools/nightshade_status tools/gpucomp_test tests/unit_test
 
 # Quick gate before a release (see TESTING.md): builds with warnings as errors,
 # and refuses test switches in the release code.
+tests/unit_test: tests/unit_test.m engine.m app/version.h
+	clang -fobjc-arc -O2 -w $(INC) tests/unit_test.m $(LIBS) $(FW) -o $@
+
+# No adapter, no GPU: version comparison, modes from an EDID, the order of the weak-link steps.
+unit-test: tests/unit_test
+	tests/unit_test
+
 check: engine.o usbdisplay
 	clang -c -fobjc-arc -O2 -Wall -Werror $(INC) engine.m -o /dev/null
 	clang -fobjc-arc -O2 -Wall -Werror $(INC) -fsyntax-only cli.m
 	clang -fobjc-arc -O2 -Wall -Werror $(INC) -I. -fsyntax-only app/main.m
+	$(MAKE) unit-test
 	@if grep -n 'getenv("FL_' engine.m cli.m; then echo "check: test switches found in release code"; exit 1; fi
 	@if [ -f tools/private-words.txt ] && git grep -n -i -f tools/private-words.txt -- . ':!tools/private-words.txt' ; then echo "check: a private word is in a tracked file"; exit 1; fi
 	@tools/check-content.sh
