@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             char err[256] = "";
             fl_set_buffering(2);      // adaptive, as the app
-            fl_set_iousb(1);
+            fl_set_iousb(0);
             fl_set_depth(0);          // adaptive
             fl_set_libusb_rt(1);
             fl_set_audio(0);

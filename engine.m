@@ -479,7 +479,7 @@ static struct slot slots[SLOTS];
 // Pixel stream through Apple's IOUSBHost (raw formats): its I/O buffers are mapped for the USB controller once, while
 // libusb makes the kernel map each 6 MB frame on every send. Registers and chip events stay on libusb.
 static int gpu_on = 0;
-static int io_wanted = 1, io_on = 0;
+static int io_wanted = 0, io_on = 0;
 static IOUSBHostInterface *io_intf; static IOUSBHostPipe *io_pipe; static NSMutableData *io_data[NBUF];
 void fl_set_iousb(int on) { io_wanted = on; }
 static void iousb_close(void) {
