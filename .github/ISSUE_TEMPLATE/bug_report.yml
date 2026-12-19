@@ -1,0 +1,57 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send
+      options:
+        - label: I searched the open and closed issues and did not find this problem (or I am adding what is different)
+          required: true
+        - label: I am on the latest release
+          required: true
+        - label: This report is about one problem
+          required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What you did, in order, and how often it happens (every time, or once in a few hours). Say what you already tried (replug, another port, another mode).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: What you thought would happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: What happened instead. Be specific, for example "the picture goes black for about a second every 10 minutes", not "it does not work".
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version (menu bar icon, About)
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setup
+      description: Mac model, macOS version, how the adapter is connected (direct USB 3.0 port, hub, dock, USB 2.0), the monitor, the mode and format you chose.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Your log (required)
+      description: Paste the lines around the problem from ~/Library/Logs/FL2000Display.log. Copy the file before restarting the app (it is trimmed at 1 MB). Remove anything that names your computer. Reports without a log are hard to act on and may be closed until one is added.
+      render: text
+    validations:
+      required: true
