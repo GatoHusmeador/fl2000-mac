@@ -58,7 +58,7 @@ static NSArray *kModes, *kColorTitles;
         }
     }
     setvbuf(stdout, NULL, _IOLBF, 0); setvbuf(stderr, NULL, _IOLBF, 0);
-    printf("---- FL2000 Display started %s\n", NSDate.date.description.UTF8String);
+    printf("---- FL2000 Display %s (build %s) started %s\n", [self version].UTF8String, [self build].UTF8String, NSDate.date.description.UTF8String);
 
     kModes = @[ @"720p", @"1080p", @"480p" ];
     kColorTitles = @[ @"Compressed 16-bit", @"16-bit raw, dithered", @"16-bit raw", @"24-bit raw", @"Compressed 24-bit (experimental)", @"Auto (recommended): 24-bit on USB 3, compressed on USB 2" ];
@@ -203,6 +203,8 @@ static NSArray *kModes, *kColorTitles;
 static NSString *const kReleasesAPI = @"https://api.github.com/repos/GatoHusmeador/fl2000-mac/releases?per_page=10";
 static NSString *const kProjectURL = @"https://github.com/GatoHusmeador/fl2000-mac";
 - (NSString *)version { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"; }
+// The build is the commit it was made from (set when the app is built), so a report says exactly which code ran.
+- (NSString *)build { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?"; }
 - (void)lookForUpdate:(void (^)(NSString *latest, NSString *url, NSString *zip, NSString *error))done {
     NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kReleasesAPI]];
     [rq setValue:[NSString stringWithFormat:@"FL2000Display/%@", [self version]] forHTTPHeaderField:@"User-Agent"];   // nothing about the user or machine
@@ -317,7 +319,7 @@ static void failAlert(NSString *what, NSString *why) {
 }
 - (void)showAbout:(id)s {
     NSAlert *a = [[NSAlert alloc] init];
-    a.messageText = [NSString stringWithFormat:@"FL2000 Display %@", [self version]];
+    a.messageText = [NSString stringWithFormat:@"FL2000 Display %@ (build %@)", [self version], [self build]];
     a.informativeText = @"A user-space driver for Fresco Logic FL2000 USB 3.0 to HDMI adapters on Apple Silicon.\nGPL-2.0. Not affiliated with Fresco Logic.\n\n" "https://github.com/GatoHusmeador/fl2000-mac";
     [a addButtonWithTitle:@"OK"]; [a addButtonWithTitle:@"Open Project Page"];
     [NSApp activateIgnoringOtherApps:YES];

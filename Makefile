@@ -18,6 +18,7 @@ $(APP): app/main.m app/Info.plist app/icons/AppIcon.icns $(wildcard app/icons/me
 	rm -rf $(APP) && mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks $(APP)/Contents/Resources
 	clang -fobjc-arc -O2 -Wall $(INC) app/main.m engine.o $(LIBS) $(FW) -framework AppKit -framework ServiceManagement -o $(APP)/Contents/MacOS/FL2000Display
 	cp app/Info.plist $(APP)/Contents/Info.plist
+	/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $$(git rev-parse --short HEAD 2>/dev/null || echo unknown)$$(git diff --quiet HEAD 2>/dev/null || echo -dirty)" $(APP)/Contents/Info.plist
 	cp app/icons/AppIcon.icns app/icons/menu-*.png $(APP)/Contents/Resources/
 	cp LICENSE $(APP)/Contents/Resources/LICENSE.txt
 	cp $(BREW)/opt/libusb/COPYING $(APP)/Contents/Resources/libusb-LICENSE.txt
