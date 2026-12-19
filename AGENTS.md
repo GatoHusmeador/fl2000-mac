@@ -40,6 +40,15 @@ Only when the maintainer asks.
 3. Zip it as `FL2000 Display.app` (with the space). The in-app updater looks for that name; the Makefile builds `FL2000Display.app`.
 4. Unzip the result, verify the signature, and publish it as a GitHub release tagged `v<version>` with short notes that include the results template from TESTING.md section 0.
 
+## If libusb stops working on a new macOS
+
+Everything the adapter needs (set-up, registers, chip events, frames) goes through libusb, which on macOS sits on Apple's older IOUSBLib interface.
+Until 0.4.9 the engine could also send raw frames through Apple's IOUSBHost framework (mapped buffers, about 3% of a core less CPU). It was removed
+because it gave more late frames and a rougher mode switch than libusb in every test (#56), and a second path is a second place for bugs. The last
+release that has it is 0.4.9 (commit `1b7f9f5`; `git show 1b7f9f5:engine.m` and look for `iousb_open`). Frames through IOUSBHost need one fixed buffer
+length, so they cannot carry the compressed formats, and the set-up still needs libusb, so bringing it back only helps if libusb's frame transfers
+alone are broken. If libusb stops working altogether, the fix is a port of the control transfers and the frame path to IOUSBHost.
+
 ## Measuring
 
 - The log is `~/Library/Logs/FL2000Display.log`. It is cleared at app start when it grows past 1 MB, so copy it before restarting.
