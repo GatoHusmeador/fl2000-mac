@@ -43,8 +43,8 @@ Before you open an issue:
 2. **Update first.** Check you are on the latest release (menu bar icon, About, or the Releases page). If it is already fixed there, you are done.
 3. **If the same problem is already reported**, add to that issue instead of opening a new one: say what is different about your setup, and add your log lines. A "+1" alone does not help; the Mac, adapter, link and monitor do.
 4. **One problem per issue.** If you have two, open two. Keep a bug report and a feature request separate.
-5. **Make it reproducible.** Say what you did, what you expected, what happened, and how often (every time, or once in a few hours). Say what you tried already (replug, another port, another mode).
-6. **Include the log.** `~/Library/Logs/FL2000Display.log` is trimmed at 1 MB, so copy it before restarting the app, and paste only the lines around the problem. Remove anything that names your computer.
+5. **Give the expected and the actual result, and the steps.** Write what you expected to happen and what happened instead, as two separate statements, then the steps that lead to it and how often it happens (every time, or once in a few hours). Say what you tried already (replug, another port, another mode).
+6. **Present your log (required).** `~/Library/Logs/FL2000Display.log` is trimmed at 1 MB, so copy it before restarting the app, and paste the lines around the problem. Remove anything that names your computer. A report without a log may be closed until one is added.
 7. **Describe your setup.** Mac model and chip, macOS version, how the adapter connects (direct USB 3.0 port, hub, dock, USB 2.0), the monitor, and the mode and format you chose. Results through hubs and docks differ from direct ones, so say which.
 8. **Be specific and keep it factual.** "It flickers about once a second at 1080p60 raw, log attached" is a report. "It does not work" is not.
 

@@ -14,9 +14,24 @@ body:
         - label: This report is about one problem
           required: true
   - type: textarea
-    id: what
+    id: steps
     attributes:
-      label: What happened, and what did you expect?
+      label: Steps to reproduce
+      description: What you did, in order, and how often it happens (every time, or once in a few hours). Say what you already tried (replug, another port, another mode).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: What you thought would happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: What happened instead. Be specific, for example "the picture goes black for about a second every 10 minutes", not "it does not work".
     validations:
       required: true
   - type: input
@@ -35,8 +50,8 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: Log lines around the problem
-      description: From ~/Library/Logs/FL2000Display.log. Copy it before restarting the app (it is trimmed at 1 MB). Remove anything that names your computer.
+      label: Your log (required)
+      description: Paste the lines around the problem from ~/Library/Logs/FL2000Display.log. Copy the file before restarting the app (it is trimmed at 1 MB). Remove anything that names your computer. Reports without a log are hard to act on and may be closed until one is added.
       render: text
     validations:
       required: true
