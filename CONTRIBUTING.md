@@ -1,0 +1,46 @@
+# Contributing
+
+Thanks for helping. This is a macOS driver and menu-bar app for the FL2000 USB 3.0 to HDMI adapter, released under GPL-2.0. `AGENTS.md` has the layout and build notes; `TESTING.md` says what is tested and how.
+
+## Before you start
+
+- For anything larger than a small fix, open an issue first and say what you want to change. It saves you work if the idea does not fit.
+- One change per pull request, branched from `main`.
+- Say what you tested, on which adapter and link, in the PR (the template asks).
+
+## What you need
+
+- A Mac with Apple Silicon (say which) and the adapter. Many changes can only be judged on hardware. If you have no adapter, say so in the PR; the maintainer will test it, and the change must still pass `make check`.
+- Xcode command line tools and libusb (`/opt/homebrew/bin/brew install libusb`).
+
+## Rules for code
+
+1. `make check` must pass. GitHub runs it on every pull request.
+2. No test switches on `main`: no `getenv("FL_...")` in `engine.m` or `cli.m`. Put experiments on a test branch or in a scratch copy and send only the result.
+3. No experiment, replay or register-poking code. Registers are written from a documented place or not at all.
+4. New behaviour comes with a check in `TESTING.md` (a hardware case with a pass condition you can see) or a software test in `make check`.
+5. Comments state what the code does, and the licence or credit. They do not say how the driver was made.
+6. Warnings are errors. American spelling ("color").
+7. Changes that touch the USB path, buffering, the watchdog or frame timing need an A/B against the current release (`TESTING.md`, section 6), with the numbers in the PR.
+
+## Licence and where code comes from
+
+- By contributing you agree your work is released under GPL-2.0.
+- Do not add anything derived from the vendor's Windows driver: no files, no disassembly, no decompiler output, no USB captures, and do not describe what such material shows. Fresco Logic's public GPL-2.0 Linux driver may be quoted with credit.
+- Only code you wrote, or code with a compatible licence and a clear source. `make check` rejects binaries, other file types, licence notices that do not fit and new libraries. It cannot tell where hand-written code came from, so that is on you.
+- If you used an AI assistant, say so in the PR. You are still responsible for the licence and for having tested it.
+
+## Rules for text (commits, PRs, issues)
+
+- No hostnames, machine names, IP addresses, email addresses or other personal details. Say "the Linux desktop", not its name. Check logs before pasting them: they can name your monitor and Mac.
+- Commit messages say what changed and what was tested and on which link (USB 2.0 or USB 3.0).
+- No history rewrites and no force pushes on shared branches.
+
+## Reports
+
+- Bug: use the bug template and paste the log lines (`~/Library/Logs/FL2000Display.log`; it is trimmed at 1 MB, so copy it before restarting the app).
+- Hardware report: the hardware template asks for the Mac, macOS, adapter, link and monitor, so results from different setups can be compared.
+
+## Releases
+
+Only the maintainer cuts releases, after the tiers in `TESTING.md` section 0 have passed. A merged pull request is not a release.

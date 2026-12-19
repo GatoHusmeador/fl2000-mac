@@ -1,0 +1,38 @@
+name: Hardware report
+description: How the adapter works (or does not) on your setup
+labels: [hardware]
+body:
+  - type: input
+    id: mac
+    attributes:
+      label: Mac model and chip, macOS version
+    validations:
+      required: true
+  - type: input
+    id: adapter
+    attributes:
+      label: Adapter (brand, model, USB ID if you know it)
+    validations:
+      required: true
+  - type: dropdown
+    id: link
+    attributes:
+      label: How it is connected
+      options:
+        - Direct USB 3.0 port
+        - Through a hub
+        - Through a dock
+        - USB 2.0
+    validations:
+      required: true
+  - type: input
+    id: monitor
+    attributes:
+      label: Monitor or TV (model, resolution, refresh rate)
+  - type: textarea
+    id: result
+    attributes:
+      label: What worked and what did not
+      description: Mode and format used, how long you ran it, stalls and late frames from the log if you have them.
+    validations:
+      required: true

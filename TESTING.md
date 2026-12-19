@@ -1,6 +1,49 @@
 # Testing
 
-Hardware tests need the adapter and a monitor, so they can't run in CI. This file says what to run before a release.
+Hardware tests need the adapter and a monitor, so they can't run in CI. This file says what to run before a release, how to run it, and how to compare two builds.
+
+## 0. Release test plan
+
+A release is cut only when every tier below has passed on the build that will ship (the exact commit, built with `make FL2000Display.app`). Write the results into the release notes or the release issue using the template at the end of this section.
+
+| Tier | What | Who | Gate |
+|---|---|---|---|
+| T0 | `make check` (section 1), and the pure-software tests under `make check` as they are added (section 5) | CI and the author | Must pass; fixes go in the PR |
+| T1 | Smoke on a USB 3.0 port: H1, H5, H8, H9 | Maintainer | All pass |
+| T2 | Checks for what the change touched (matrix below) | Maintainer, author reports what they ran | All listed checks pass |
+| T3 | Soak: the installed build runs for at least 24 hours of normal use. Read the log at the end (section 3) | Maintainer | No restart loop, no `could not create the virtual display` streak, stall rate no worse than the previous release (below) |
+| T4 | A/B against the previous release, only when the change touches the USB path, buffering, the watchdog, or frame timing (section 6) | Maintainer | No worse on late frames and hard stalls per hour |
+
+If T1 or T2 fails, fix and start the tiers over for the new commit. If only T3 or T4 fails, do not release; open an issue with the log and the numbers.
+
+### Which checks for which change
+
+| The change touches | Run in T2 |
+|---|---|
+| USB transfers, queue depth, buffers, the watchdog | H1, H2, H4, H9, H11, H13, H19, and T4 |
+| Registers, timing, resolution list, EDID | H1, H2, H3, H7, H10 |
+| Compression or GPU encoding | H2, H18, and a soak with compressed frames (`./usbdisplay 1800 1080p c24`) |
+| Weak-link step-down, fallback modes | H11, and T4 with forced switches |
+| Sleep, wake, lock, display sleep, virtual display | H6, H14, H20, H21, H12 |
+| Updater or installer drive | H16, H17 |
+| App menu or settings | H8, H12, plus the menu item changed |
+| Audio | H1 with audio on, and a 10-minute audio check by ear |
+| Docs or comments only | T0 only |
+
+### Results template (paste into the release notes)
+
+```
+Commit:
+Mac / macOS:
+Adapter and link (USB 3.0 direct, hub or dock, USB 2.0):
+Monitor:
+T0: pass
+T1: H1 H5 H8 H9  pass / fail
+T2: (checks run)  pass / fail
+T3: hours run, late frames per hour, hard stalls per hour, CPU of one core
+T4: (if it applied) A runs, B runs, numbers
+Notes:
+```
 
 ## 1. Automatic gate: `make check`
 
@@ -38,6 +81,9 @@ Record the result of each in the release notes or the issue.
 | H17 | A build with an older version number, `lastupdatecheck` cleared, started while the display comes up | After 20 s a popup offers the newest release; the display comes up even while the popup is open; Skip This Version stops it asking |
 | H18 | `make gpu-test` (no adapter), then on a weak link `./usbdisplay 120 1080p comp` | 32 of 32 cases pass; the log says `GPU conversion on (compressed 24-bit)`; a still and a moving picture look right; CPU use is far lower than before |
 | H19 | USB 2.0: replug the adapter, then start the app or `./usbdisplay 25` eight times in a row | Every start brings the picture up with no stall; the installer drive is ejected once, a few seconds after the first picture, and never on later starts |
+| H20 | Turn all displays off (screen sleep) for 10 minutes with the app running, then wake | The log has no repeating `start failed` lines; at most one restart; the Mac can sleep (see #54) |
+| H21 | Lock the screen for a minute, then unlock | The extra display stays; no `screen unlocked: restarting the stream` for a healthy stream (see #55) |
+| H22 | Start the app with a 1 MB log already in place, twice | The old log is kept (rotated), not deleted |
 
 Watch the TV while H2 runs: a stall should look like a short flicker, not a long black screen.
 
@@ -45,8 +91,37 @@ Watch the TV while H2 runs: a stall should look like a short flicker, not a long
 
 - Each stall: `!! USB stall #n`, then `picture back N ms` (fast watchdog) or `restarting stream`.
 - No `hashcheck` or `replay` lines (test code only).
+- After a soak (T3): no run of `start failed: could not create the virtual display` lines, no stream restart more often than every few minutes without a cause, no `screen unlocked: restarting the stream` for a stream that was healthy, and no stall counter that is huge or negative.
+- Copy the log before restarting the app; it is trimmed at 1 MB.
 
-## 4. Adding a test
+## 4. Baselines (fill in at each release)
 
-- Put a hardware check in the table above, with a pass condition you can see on screen or in the log.
+Measure on a USB 3.0 direct port, 1080p60 raw, HDMI audio on, 20 minutes, after the first 20 seconds. Count `!! USB stall #` (hard stalls) and `late frame:` lines; read CPU from the `process CPU` lines of `./usbdisplay`.
+
+| Release | Hard stalls per hour | Late frames per hour | CPU of one core | Notes |
+|---|---|---|---|---|
+| 0.4.9 (libusb) | | | | |
+
+## 5. Software tests without the adapter (planned)
+
+These should run in `make check` and need no hardware. Add them one at a time; each one is a good first contribution.
+- Version comparison used by the updater.
+- EDID parsing and mode selection from sample EDIDs (use made-up EDID bytes, never a captured one that carries a serial number).
+- Compression round trip: encode a made-up picture and decode it with a reference decoder (`make gpu-test` covers the GPU side today).
+- The weak-link step-down rules (which mode follows which, for each "When the connection is weak" choice).
+- Log rotation and the stall counters (including that they never wrap).
+
+## 6. Comparing two builds (A/B)
+
+Used when a change might alter timing or reliability. This is the method that found the IOUSBHost problem (#56).
+1. Change one thing between A and B; same Mac, adapter, cable, monitor, content and settings.
+2. Run one case first and read its real output (late-frame lines, `USB stall` lines). Only then start the batch.
+3. Alternate the order A B B A (or A B A B) so warm-up and time of day do not favour one side, and wake the displays before each run (a sleeping display makes the virtual display fail, see #54).
+4. Count per run: hard stalls, late frames (and which were real stalls), CPU. For a forced mode switch, use at least 48 switches per side.
+5. Report the counts and a two-sided p-value, and say when the numbers are too small to settle it.
+Test switches for forcing switches or choosing a path live in a scratch copy, never on `main`.
+
+## 7. Adding a test
+
+- Put a hardware check in the table in section 2, with a pass condition you can see on screen or in the log.
 - Put a pure-software check in `make check`, not in a shell script that depends on a machine.

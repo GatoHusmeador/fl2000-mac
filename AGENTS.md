@@ -1,5 +1,7 @@
 # Notes for agents and contributors
 
+See also `CONTRIBUTING.md` (rules for outside contributors) and `TESTING.md` (release test plan).
+
 This repo is a macOS driver and menu-bar app for the FL2000 USB 3.0 to HDMI adapter (GPL-2.0). Read this before changing code.
 
 ## Layout
@@ -22,7 +24,7 @@ This repo is a macOS driver and menu-bar app for the FL2000 USB 3.0 to HDMI adap
 
 - `main` is the only long-lived branch. Branch from it, one change per branch.
 - Open a PR into `main` with `Fixes #N` when there is an issue. GitHub runs `make check` on it.
-- The maintainer tries it on real hardware (TESTING.md), then it is squash merged.
+- The maintainer tries it on real hardware (TESTING.md, tiers T1 and T2), then it is squash merged. Releases need the full plan (T0 to T4).
 - After a merge, check the commits you meant to ship are on `main`: a push made after the merge is not included.
 - `main` has **no test switches**. Every `getenv("FL_...")` in `engine.m` is a test hook and belongs on a test branch. `make check` fails if one appears.
 - Do not merge experiment code, replay code or register experiments.
@@ -36,7 +38,7 @@ Only when the maintainer asks.
 1. Set the version in `app/Info.plist` (PR into `main`).
 2. On a clean `main`: `make check`, then `make FL2000Display.app`.
 3. Zip it as `FL2000 Display.app` (with the space). The in-app updater looks for that name; the Makefile builds `FL2000Display.app`.
-4. Unzip the result, verify the signature, and publish it as a GitHub pre-release tagged `v<version>` with short notes.
+4. Unzip the result, verify the signature, and publish it as a GitHub release tagged `v<version>` with short notes that include the results template from TESTING.md section 0.
 
 ## Measuring
 
