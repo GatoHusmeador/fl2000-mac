@@ -2,6 +2,17 @@ name: Bug report
 description: Something does not work as it should
 labels: [bug]
 body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you send
+      options:
+        - label: I searched the open and closed issues and did not find this problem (or I am adding what is different)
+          required: true
+        - label: I am on the latest release
+          required: true
+        - label: This report is about one problem
+          required: true
   - type: textarea
     id: what
     attributes:
