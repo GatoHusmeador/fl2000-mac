@@ -2,6 +2,7 @@
 // Starts the extra display when the adapter is plugged in, stops it when it is removed,
 // follows sleep/wake, and keeps its settings in user defaults.
 #import <AppKit/AppKit.h>
+#import "version.h"
 #import <ServiceManagement/ServiceManagement.h>
 #include "../engine.h"
 
@@ -22,6 +23,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property BOOL sleeping, askedForAccess, noMonitor;
 @property int unlockCheck;                         // tick at which to look for frames after an unlock, 0 = none
 @property unsigned long unlockCaptured;            // captured frames when the screen was unlocked
+@property BOOL screensAsleep;                      // every display is asleep: macOS refuses a new virtual display until one wakes
 @property(copy) NSString *weakLink;
 @property(strong) NSMenu *weakMenu;
 @property(strong) NSMenuItem *weakItem;
@@ -63,7 +65,8 @@ static NSArray *kModes, *kColorTitles;
 
     // A menu-bar app is a background app: without this macOS throttles its timers and threads
     // (App Nap) and the USB stream stalls every few seconds.
-    self.activity = [NSProcessInfo.processInfo beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+    // Idle system sleep stays allowed, so an idle Mac can still sleep (and the displays can turn off) overnight.
+    self.activity = [NSProcessInfo.processInfo beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
                                                                   reason:@"Streaming frames to a USB display"];
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     self.q = dispatch_queue_create("fl2000.engine", qa);
@@ -76,6 +79,9 @@ static NSArray *kModes, *kColorTitles;
     NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
     [nc addObserver:self selector:@selector(willSleep:) name:NSWorkspaceWillSleepNotification object:nil];
     [nc addObserver:self selector:@selector(didWake:) name:NSWorkspaceDidWakeNotification object:nil];
+    [nc addObserver:self selector:@selector(screensDidSleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [nc addObserver:self selector:@selector(screensDidWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    self.screensAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0;
     // The stream can start at the lock screen and then get no frames until the user unlocks, so restart it on unlock.
     [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(screenUnlocked:) name:@"com.apple.screenIsUnlocked" object:nil];
 
@@ -197,16 +203,6 @@ static NSArray *kModes, *kColorTitles;
 static NSString *const kReleasesAPI = @"https://api.github.com/repos/GatoHusmeador/fl2000-mac/releases?per_page=10";
 static NSString *const kProjectURL = @"https://github.com/GatoHusmeador/fl2000-mac";
 - (NSString *)version { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"; }
-// "0.4.2-beta" -> 0.4.2 (suffix ignored); > 0 when a is newer than b
-static int compareVersions(NSString *a, NSString *b) {
-    NSArray *x = [[[a stringByReplacingOccurrencesOfString:@"v" withString:@""] componentsSeparatedByString:@"-"].firstObject componentsSeparatedByString:@"."];
-    NSArray *y = [[[b stringByReplacingOccurrencesOfString:@"v" withString:@""] componentsSeparatedByString:@"-"].firstObject componentsSeparatedByString:@"."];
-    for (NSUInteger i = 0; i < MAX(x.count, y.count); i++) {
-        int p = i < x.count ? [x[i] intValue] : 0, q = i < y.count ? [y[i] intValue] : 0;
-        if (p != q) return p > q ? 1 : -1;
-    }
-    return 0;
-}
 - (void)lookForUpdate:(void (^)(NSString *latest, NSString *url, NSString *zip, NSString *error))done {
     NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kReleasesAPI]];
     [rq setValue:[NSString stringWithFormat:@"FL2000Display/%@", [self version]] forHTTPHeaderField:@"User-Agent"];   // nothing about the user or machine
@@ -219,7 +215,7 @@ static int compareVersions(NSString *a, NSString *b) {
         for (NSDictionary *r1 in rel) {
             if ([r1[@"draft"] boolValue]) continue;
             NSString *tag = r1[@"tag_name"]; if (![tag isKindOfClass:NSString.class]) continue;
-            if (!best || compareVersions(tag, best) > 0) {
+            if (!best || fl_compare_versions(tag, best) > 0) {
                 best = tag; bestURL = r1[@"html_url"]; bestZip = nil;
                 for (NSDictionary *as in r1[@"assets"]) {
                     NSString *u = as[@"browser_download_url"];
@@ -243,7 +239,7 @@ static int compareVersions(NSString *a, NSString *b) {
     if (self.updatePopupOpen) return;
     NSAlert *a = [[NSAlert alloc] init];
     NSString *latest = u[@"latest"], *zip = u[@"zip"];
-    BOOL asked = [u[@"asked"] boolValue] || u[@"error"], newer = latest && compareVersions(latest, [self version]) > 0;
+    BOOL asked = [u[@"asked"] boolValue] || u[@"error"], newer = latest && fl_compare_versions(latest, [self version]) > 0;
     BOOL canInstall = newer && zip.length && [[NSFileManager defaultManager] isWritableFileAtPath:NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent];
     NSMutableArray<NSString *> *buttons = [NSMutableArray array];
     if (u[@"error"]) { a.messageText = @"Could not check for updates"; a.informativeText = u[@"error"]; }
@@ -285,7 +281,7 @@ static void failAlert(NSString *what, NSString *why) {
         NSString *app = [out stringByAppendingPathComponent:@"FL2000 Display.app"];
         NSBundle *nb = [NSBundle bundleWithPath:app];
         NSString *nv = [nb objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-        if (un.terminationStatus || !nb || ![nb.bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier] || !nv || compareVersions(nv, [self version]) <= 0) {
+        if (un.terminationStatus || !nb || ![nb.bundleIdentifier isEqualToString:NSBundle.mainBundle.bundleIdentifier] || !nv || fl_compare_versions(nv, [self version]) <= 0) {
             failAlert(@"The downloaded update is not valid", @"It is not a newer copy of this app, so nothing was changed."); return; }
         NSTask *cs = [[NSTask alloc] init]; cs.launchPath = @"/usr/bin/codesign"; cs.arguments = @[@"--verify", @"--deep", app];
         [cs launch]; [cs waitUntilExit];
@@ -313,7 +309,7 @@ static void failAlert(NSString *what, NSString *why) {
     [self lookForUpdate:^(NSString *latest, NSString *url, NSString *zip, NSString *err) {
         if (err) return;
         [self.d setObject:NSDate.date forKey:@"lastupdatecheck"];
-        if (compareVersions(latest, [self version]) <= 0) return;
+        if (fl_compare_versions(latest, [self version]) <= 0) return;
         dispatch_async(dispatch_get_main_queue(), ^{ self.updateItem.title = [NSString stringWithFormat:@"Update available: %@…", latest]; });
         if (![latest isEqualToString:[self.d stringForKey:@"skippedUpdate"]])
             [self performSelectorOnMainThread:@selector(showUpdate:) withObject:@{@"latest": latest, @"url": url, @"zip": zip ?: @""} waitUntilDone:NO];
@@ -394,6 +390,21 @@ static void failAlert(NSString *what, NSString *why) {
     dispatch_async(self.q, ^{ [self endSleep:"wake" delay:12]; });        // 3 s for USB to come back
 }
 
+// With every display asleep macOS cannot create the virtual display, so a start would fail and be retried all night. Wait for a display to wake instead.
+- (void)screensDidSleep:(NSNotification *)n {
+    dispatch_async(self.q, ^{ if (!self.screensAsleep) printf("%s displays asleep: not starting until one wakes\n", NSDate.date.description.UTF8String); self.screensAsleep = YES; });
+}
+- (void)screensDidWake:(NSNotification *)n {
+    dispatch_async(self.q, ^{
+        if (!self.screensAsleep) return;
+        printf("%s displays awake\n", NSDate.date.description.UTF8String);
+        self.screensAsleep = NO;
+        if (self.state == StError) { self.state = StWaiting; self.message = @""; }
+        if (self.holdoff > 4) self.holdoff = 4;                  // a display is back: try soon, not in half a minute
+        [self refreshUI];
+    });
+}
+
 - (void)screenUnlocked:(NSNotification *)n {
     dispatch_async(self.q, ^{
         printf("%s unlock\n", NSDate.date.description.UTF8String);
@@ -440,7 +451,7 @@ static void failAlert(NSString *what, NSString *why) {
     }
     self.unlockCheck = 0;
     if (self.holdoff > 0) { self.holdoff--; return; }
-    if (self.sleeping || ![self enabled]) return;
+    if (self.sleeping || self.screensAsleep || ![self enabled]) return;
     if (self.state == StDisabled || self.state == StSleeping) self.state = StWaiting;
     if (self.ticks % 8 != 0) return;                       // look for the adapter every 2 s
     // With no monitor, only ask the adapter whether one has appeared; try a full start now and then in case it cannot tell.
@@ -464,7 +475,6 @@ static void failAlert(NSString *what, NSString *why) {
     char err[256] = "";
     NSInteger c = [self color];
     fl_set_buffering([self.d objectForKey:@"deepbuf"] ? (int)[self.d boolForKey:@"deepbuf"] : 2);   // default: adaptive
-    fl_set_iousb([self.d objectForKey:@"iousb"] ? [self.d boolForKey:@"iousb"] : YES);   // raw frames go through IOUSBHost unless `iousb` is set to false
     fl_set_chunks((int)[self.d integerForKey:@"chunks"]);
     fl_set_libusb_rt([self.d objectForKey:@"libusbrt"] ? [self.d boolForKey:@"libusbrt"] : YES);   // libusb's own thread runs real-time unless `libusbrt` is false
     fl_set_audio([self audioOn]);                    // hidden, experimental: HDMI mode + audio setup

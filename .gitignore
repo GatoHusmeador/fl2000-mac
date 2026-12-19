@@ -8,3 +8,4 @@ tools/nightshade_status
 tools/movewin
 tools/gpustress
 tools/gpucomp_test
+tests/unit_test
