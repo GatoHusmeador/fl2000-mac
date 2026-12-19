@@ -8,8 +8,16 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Current release: [0.4.9](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
+> **Current release: [0.4.10](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
 > Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
+
+## New in 0.4.10
+
+- **Sleeping displays no longer cause a restart loop.** With every display off, macOS cannot create the virtual display, so the app used to retry every ~40 seconds all night. It now waits for a display to wake and starts within about 15 seconds of it. The app also no longer keeps an idle Mac from sleeping (#54).
+- **Unlocking no longer restarts a healthy stream.** The extra display used to disappear for about 15 seconds at every unlock; now the app restarts only if no frames arrive after it (#55).
+- **Frames go through libusb only.** The IOUSBHost frame path is removed: in side-by-side runs it gave more late frames and a rougher mode switch (#56).
+- **The About window and the log's first line show the build** (the commit the app was made from).
+- For contributors: [CONTRIBUTING.md](CONTRIBUTING.md), a release test plan in [TESTING.md](TESTING.md), issue and PR templates, and unit tests that run without the adapter.
 
 ## New in 0.4.9
 
@@ -167,6 +175,9 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - USB 2.0 (0.4.7): eight starts at 720p and 800x600 with no stall.
 - 0.4.8: HDMI cable unplug and replug, TV standby, and starting with no cable, on a TV. Unlock after sleep was only
   simulated. The update popup offered and installed a newer release once.
+- 0.4.10, USB 3.0 direct port, 1080p60 raw: 10 minutes with 0 stalls and 0 late frames; adapter replug; quit and restart;
+  displays off for 10 minutes and for a whole night with no failed starts (the picture was back within 15 s of the wake);
+  lock and unlock with no restart; sleep and wake of the Mac. Not run: the weak-link fallback, USB 2.0 and a 24-hour soak.
 - Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. The extra display appears only after you
   unlock.
 
@@ -203,7 +214,7 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Uses the **private `CGVirtualDisplay`, CoreBrightness and ScreenCaptureKit APIs**, which Apple can change at any time.
 - The adapter can stop giving a picture after a long test run or heat-up, while the app still shows it as running. Unplug
   the adapter's USB cable, wait a few seconds, and plug it back in. A plain app restart did not fix it in our tests.
-- The extra display appears only after you unlock the Mac, because macOS does not create it on the lock screen.
+- The extra display appears only after you unlock the Mac, because macOS does not create it on the lock screen. While every display is off the app waits instead of retrying, and the picture returns when one wakes.
 - Every update, and every rebuild, resets the Screen Recording permission, so you allow it again afterwards.
 - 0.4.3 and earlier can freeze after sleep/wake (the menu-bar icon disappears and the screen stays black). Fixed in
   0.4.4. Open at login is implemented but not properly tested.
@@ -214,10 +225,10 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Planned
 
-- Rules and tests for outside contributions (#45).
-- DDC/CI input switching (#2): blocked, no way found yet through this adapter.
+- More software tests that need no adapter (#63): the compression round trip, log rotation and the stall counters. Marked **good first issue**.
+- DDC/CI input switching (#2): blocked, no way found yet through this adapter. Marked **help wanted**.
 
-Both are marked **help wanted**.
+To help, read [CONTRIBUTING.md](CONTRIBUTING.md) first: it covers how to propose a change, what to test and on which link, the licence rules, and how to report an issue.
 
 ## Credits and licence
 
