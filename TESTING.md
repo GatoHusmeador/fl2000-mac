@@ -103,14 +103,20 @@ Measure on a USB 3.0 direct port, 1080p60 raw, HDMI audio on, 20 minutes, after 
 |---|---|---|---|---|
 | 0.4.9 (libusb) | | | | |
 
-## 5. Software tests without the adapter (planned)
+## 5. Software tests without the adapter
 
-These should run in `make check` and need no hardware. Add them one at a time; each one is a good first contribution.
-- Version comparison used by the updater.
-- EDID parsing and mode selection from sample EDIDs (use made-up EDID bytes, never a captured one that carries a serial number).
-- Compression round trip: encode a made-up picture and decode it with a reference decoder (`make gpu-test` covers the GPU side today).
-- The weak-link step-down rules (which mode follows which, for each "When the connection is weak" choice).
+`make check` runs `tests/unit_test.m` (also `make unit-test`). It includes `engine.m`, so it can reach the engine's static functions, and needs no adapter and no GPU.
+
+Covered today:
+- Version comparison used by the updater (`app/version.h`).
+- Mode selection from a made-up EDID, no duplicates, fallback-only modes hidden, the USB 2.0 limit.
+- The weak-link step order for each "When the connection is weak" choice.
+
+Still to add (each is a good first contribution; use made-up data, never a captured EDID that carries a serial number):
+- Compression round trip: encode a made-up picture and decode it with a reference decoder (`make gpu-test` covers the GPU side today and needs a GPU).
 - Log rotation and the stall counters (including that they never wrap).
+
+When you add a test, break the code on purpose once and check the test fails.
 
 ## 6. Comparing two builds (A/B)
 
