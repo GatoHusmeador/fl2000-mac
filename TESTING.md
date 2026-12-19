@@ -9,7 +9,8 @@ Run from the repo root. It must pass before anything else.
 1. Builds `engine.o` and `usbdisplay`, and compiles `engine.m`, `cli.m` and `app/main.m` with warnings as errors.
 2. Fails if `engine.m` or `cli.m` contains a test switch (`getenv("FL_`). Test switches belong on the test branch only.
 3. Fails if a tracked file contains a word listed in `tools/private-words.txt` (create that file locally; it is not committed).
-4. Runs `tools/check-content.sh`: file types, binaries, licence notices, decompiler names and new libraries.
+4. Runs the unit tests (`make unit-test`, `tests/unit_test.m`): version comparison for the update check, the modes built from a made-up EDID (including the USB 2.0 limit), and the order of the weak-link steps for each "When the connection is weak" choice. They need no adapter and no GPU.
+5. Runs `tools/check-content.sh`: file types, binaries, licence notices, decompiler names and new libraries.
 
 GitHub runs the same target on every PR and on `main`.
 
