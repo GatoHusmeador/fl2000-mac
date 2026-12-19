@@ -125,9 +125,7 @@ settings are in the section above.
 
 ## How it works
 
-1. Brings up the FL2000 (PLL, timing, scan-out) and its IT66121 HDMI bridge over the FL2000's I2C passthrough, using libusb. Raw frames are sent through
-   libusb, as are compressed ones (`defaults write com.gatohusmeador.fl2000display iousb -bool YES` sends raw ones through Apple's IOUSBHost instead,
-   whose buffers are mapped for USB once instead of on every send, about 3% of a core less on an M1, but in testing it had more late frames).
+1. Brings up the FL2000 (PLL, timing, scan-out) and its IT66121 HDMI bridge over the FL2000's I2C passthrough, using libusb. Frames go through libusb too.
 2. Reads the monitor's EDID through the adapter and creates a virtual display with the private `CGVirtualDisplay` API,
    carrying the monitor's identity, and forces it to the chosen resolution.
 3. Captures it with ScreenCaptureKit, converts the frames and streams them over the adapter's bulk endpoint. The raw

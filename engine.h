@@ -28,9 +28,6 @@ void fl_set_audio(int on);                                         // experiment
 void fl_set_libusb_rt(int on);                                   // give libusb's own thread real-time scheduling
 void fl_latency_stats(double *avg_ms, double *max_ms, unsigned long *n);   // capture -> transfer done, since the last call
 
-// 0 (default) = send raw frames through libusb; 1 = IOUSBHost (about 3% of a core less CPU, but late frames and a rougher fallback switch). Takes effect at the next fl_start().
-void fl_set_iousb(int on);
-
 // 1 = convert the raw formats (24-bit, 16-bit dithered) on the GPU. Takes effect at the next fl_start().
 
 // Optional experiment: send each frame as n back-to-back bulk transfers (1 = one transfer). Takes effect at the next fl_start().

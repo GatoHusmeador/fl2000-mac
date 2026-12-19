@@ -1,7 +1,7 @@
 // usbdisplay: command-line front end for the FL2000 engine.
 // Usage: usbdisplay [seconds] [mode] [c24] [smooth|color|comp] [40] [50]      (defaults: 3600, 1080p; c24 = compressed 24-bit)
 // Default is the compressed format.
-// Same defaults as the menu-bar app: compressed format, adaptive buffering, GPU conversion, IOUSBHost for raw frames.
+// Same defaults as the menu-bar app: compressed format, adaptive buffering, GPU conversion.
 #import <Foundation/Foundation.h>
 #include <sys/resource.h>
 #include <signal.h>
@@ -19,7 +19,6 @@ int main(int argc, char **argv) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             char err[256] = "";
             fl_set_buffering(2);      // adaptive, as the app
-            fl_set_iousb(0);
             fl_set_depth(0);          // adaptive
             fl_set_libusb_rt(1);
             fl_set_audio(0);

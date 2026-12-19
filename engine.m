@@ -28,7 +28,6 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
-#import <IOUSBHost/IOUSBHost.h>
 #import <IOKit/IOKitLib.h>
 #import <DiskArbitration/DiskArbitration.h>
 
@@ -471,35 +470,12 @@ static int stall_events = 0;
 static volatile uint64_t t_last_done = 0, fw_restart_at = 0, fw_last_good = 0;
 
 #define MAXCH 16
-struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; volatile uint64_t t_sub; int fresh; volatile int io_status; };
+struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; volatile uint64_t t_sub; int fresh; };
 static int nch = 1;                                       // frame chunks per transfer (1 = whole frame in one transfer)
 void fl_set_chunks(int n) { nch = n < 1 ? 1 : n > MAXCH ? MAXCH : n; }
 static struct slot slots[SLOTS];
 
-// Pixel stream through Apple's IOUSBHost (raw formats): its I/O buffers are mapped for the USB controller once, while
-// libusb makes the kernel map each 6 MB frame on every send. Registers and chip events stay on libusb.
 static int gpu_on = 0;
-static int io_wanted = 0, io_on = 0;
-static IOUSBHostInterface *io_intf; static IOUSBHostPipe *io_pipe; static NSMutableData *io_data[NBUF];
-void fl_set_iousb(int on) { io_wanted = on; }
-static void iousb_close(void) {
-    for (int i = 0; i < NBUF; i++) if (io_data[i]) { io_data[i] = nil; bufs[i] = NULL; }   // the kernel owns these buffers
-    io_pipe = nil;
-    if (io_intf) { [io_intf destroy]; io_intf = nil; }
-    io_on = 0;
-}
-static int iousb_open(void) {
-    CFMutableDictionaryRef match = [IOUSBHostInterface createMatchingDictionaryWithVendorID:@0x1d5c productID:@0x2000 bcdDevice:nil interfaceNumber:@0
-        configurationValue:@1 interfaceClass:nil interfaceSubclass:nil interfaceProtocol:nil speed:nil productIDArray:nil];
-    io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, match);         // consumes match
-    if (!sv) return 0;
-    NSError *e = nil;
-    dispatch_queue_t q = dispatch_queue_create("fl2000.usb", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-    io_intf = [[IOUSBHostInterface alloc] initWithIOService:sv options:IOUSBHostObjectInitOptionsNone queue:q error:&e interestHandler:nil];
-    if (io_intf && [io_intf selectAlternateSetting:1 error:&e]) io_pipe = [io_intf copyPipeWithAddress:EP_OUT error:&e];
-    if (!io_pipe) { printf("IOUSBHost not available (%s); using libusb\n", e ? e.localizedDescription.UTF8String : "no interface"); iousb_close(); return 0; }
-    return 1;
-}
 static pthread_t events_thread;
 
 static int acquire_latest(void) { pthread_mutex_lock(&mu); int b = latest; users[b]++; pthread_mutex_unlock(&mu); return b; }
@@ -538,7 +514,7 @@ static volatile unsigned out_hz = 60;                       // refresh rate of t
 static int weak_give_up = FL_GIVE_UP_SPEED, weak_40, weak_50;
 static unsigned desk_w, desk_h;                             // the size of the display macOS sees
 static int fb_possible;
-static uint8_t *set_bufs[NSET][NBUF]; static NSMutableData *set_io[NSET][NBUF];   // the sets not in use
+static uint8_t *set_bufs[NSET][NBUF];   // the sets not in use
 static int cur_set = SET_FULL;
 static dispatch_queue_t capq;                               // the capture queue; also used to change buffers safely
 static CVPixelBufferRef last_pb;                            // the latest captured picture, used only on the capture queue
@@ -614,25 +590,11 @@ static void note_status(enum libusb_transfer_status s) {
 }
 static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void frame_done(struct slot *sl, int result);
-static int io_result(IOReturn r) {
-    return r == kIOReturnSuccess ? XF_OK : r == kIOReturnAborted ? XF_CANCELLED : (r == kIOReturnNoDevice || r == kIOReturnNotAttached || r == kIOReturnNotResponding) ? XF_GONE : XF_ERROR;
-}
 static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void submit_pair(struct slot *sl) {
     sl->buf = acquire_latest();
     sl->fresh = !buf_sent[sl->buf]; buf_sent[sl->buf] = 1;
     sl->t_sub = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (io_on) {
-        NSError *e = nil; int b = sl->buf;
-        sl->io_status = XF_OK;
-        __sync_fetch_and_add(&inflight, 1);
-        if (![io_pipe enqueueIORequestWithData:io_data[b] completionTimeout:10 error:&e completionHandler:^(IOReturn st, NSUInteger n) { if (st) sl->io_status = io_result(st); }] ||
-            ![io_pipe enqueueIORequestWithData:nil completionTimeout:10 error:&e completionHandler:^(IOReturn st, NSUInteger n) { frame_done(sl, st ? io_result(st) : sl->io_status); }]) {
-            if (e.code == kIOReturnNoDevice || e.code == kIOReturnNotAttached) dev_gone = 1;
-            stream_errors++; __sync_fetch_and_sub(&inflight, 1); release_buf(b);
-        }
-        return;
-    }
     unsigned len = buflen[sl->buf], off = 0, per = nch > 1 ? (((len / nch) + 1023) & ~1023u) : len;
     int r = 0;
     for (int k = 0; k < nch && off < len && !r; k++) {
@@ -671,7 +633,6 @@ static void frame_done(struct slot *sl, int result) {
         if (prev && now > weak_from && now - prev > 1500000000ull / out_hz) { weak_gap_at[weak_gaps % WEAK_FIRST_GAPS] = now; weak_gaps++; }
         prev = now;
     }
-    else if (io_on) { if (result == XF_GONE) dev_gone = 1; if (result != XF_CANCELLED) stream_errors++; }
     release_buf(sl->buf);
     __sync_fetch_and_sub(&inflight, 1);
     if (running && !paused && !dev_gone && result == XF_OK) {
@@ -749,15 +710,6 @@ static void *fast_watchdog(void *arg) {        // restart as soon as no frame ha
 }
 static void restart_stream(void) {
     paused = 1;
-    if (io_on) {
-        [io_pipe abortWithOption:IOUSBHostAbortOptionSynchronous error:nil];
-        for (int i = 0; i < 50 && inflight > 0; i++) usleep(20000);
-        printf("  stall state: %d transfers left after abort\n", inflight); fflush(stdout);
-        [io_pipe clearStallWithError:nil];
-        paused = 0;
-        for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
-        return;
-    }
     for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_cancel_transfer(slots[i].frame[k]); libusb_cancel_transfer(slots[i].zlp); }
     for (int i = 0; i < 1000 && inflight > 0; i++) usleep(1000);
     // where did each in-flight frame stop? (status 0 = completed, 3 = cancelled; bytes the host controller moved before the cancel)
@@ -982,7 +934,7 @@ static int gpu_setup(void) {
     g_tot = [gdev newBufferWithLength:16 options:MTLResourceStorageModeShared];
     gq = [gdev newCommandQueue];
     if (!g_scr || !g_sizes || !g_lvl || !g_cnt || !g_off || !g_tot || !gp24 || !gp565 || !gq || CVMetalTextureCacheCreate(NULL, NULL, gdev, NULL, &gtc)) return 0;
-    size_t len = ((io_on ? (size_t)frame_bytes : (size_t)W * H * 3 + 16) + 16383) & ~(size_t)16383;
+    size_t len = ((size_t)W * H * 3 + 16 + 16383) & ~(size_t)16383;
     for (int i = 0; i < NBUF; i++) {
         gbuf[i] = [gdev newBufferWithBytesNoCopy:bufs[i] length:len options:MTLResourceStorageModeShared deallocator:nil];
         if (!gbuf[i]) return 0;
@@ -1170,8 +1122,7 @@ void fl_stop(void) {
     if (st_watchdog) { pthread_join(wd_thread, NULL); st_watchdog = 0; }
     if (st_slots) {
         paused = 1;
-        if (io_on) [io_pipe abortWithOption:IOUSBHostAbortOptionSynchronous error:nil];
-        else for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_cancel_transfer(slots[i].frame[k]); libusb_cancel_transfer(slots[i].zlp); }
+        for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_cancel_transfer(slots[i].frame[k]); libusb_cancel_transfer(slots[i].zlp); }
         for (int i = 0; i < 100 && inflight > 0; i++) usleep(10000);
     }
     if (st_thread) { pthread_join(events_thread, NULL); st_thread = 0; }
@@ -1179,19 +1130,18 @@ void fl_stop(void) {
         if (inflight <= 0) for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_free_transfer(slots[i].frame[k]); libusb_free_transfer(slots[i].zlp); }
         st_slots = 0;
     }
-    if (off_thread_cbs && !io_on) printf("completions handled outside our events thread: %lu\n", off_thread_cbs);
+    if (off_thread_cbs) printf("completions handled outside our events thread: %lu\n", off_thread_cbs);
     chip_events_stop();
     load_set(SET_FULL);
     CVPixelBufferRelease(last_pb); last_pb = NULL;
     for (int k = SET_720; k < NSET; k++)
-        for (int i = 0; i < NBUF; i++) { set_gbuf[k][i] = nil; if (!set_io[k][i]) free(set_bufs[k][i]); set_io[k][i] = nil; set_bufs[k][i] = NULL; }
+        for (int i = 0; i < NBUF; i++) { set_gbuf[k][i] = nil; free(set_bufs[k][i]); set_bufs[k][i] = NULL; }
     cur_out = OUT_FULL; fb_possible = 0;
     if (st_h && !dev_gone) { io_err = 0; fl_upd(R_RST, 1u << 15, 1u << 15); }   // blank the output
     if (st_claimed) { libusb_release_interface(h, 0); st_claimed = 0; }
     if (st_h) { libusb_close(h); h = NULL; st_h = 0; }
     if (st_ctx) { libusb_exit(ctx); ctx = NULL; st_ctx = 0; }
     gpu_teardown();
-    iousb_close();
     for (int i = 0; i < NBUF; i++) { free(bufs[i]); bufs[i] = NULL; }
     if (vdisplay) on_main(^{ vdisplay = nil; });
     paused = 0;
@@ -1250,9 +1200,9 @@ static void resume_stream(void) {
 static void load_set(int n) {
     if (n == cur_set) return;
     for (int i = 0; i < NBUF; i++) {
-        set_bufs[cur_set][i] = bufs[i]; set_io[cur_set][i] = io_data[i]; set_gbuf[cur_set][i] = gbuf[i];
-        bufs[i] = set_bufs[n][i]; io_data[i] = set_io[n][i]; gbuf[i] = set_gbuf[n][i];
-        set_bufs[n][i] = NULL; set_io[n][i] = nil; set_gbuf[n][i] = nil;
+        set_bufs[cur_set][i] = bufs[i]; set_gbuf[cur_set][i] = gbuf[i];
+        bufs[i] = set_bufs[n][i]; gbuf[i] = set_gbuf[n][i];
+        set_bufs[n][i] = NULL; set_gbuf[n][i] = nil;
     }
     cur_set = n;
 }
@@ -1394,12 +1344,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     h = libusb_open_device_with_vid_pid(ctx, 0x1d5c, 0x2000);
     if (!h) FAIL("adapter not found (plugged in?)");
     st_h = 1;
-    io_on = io_wanted && !compressed && weak_give_up != FL_USE_COMPRESSION && nch == 1 && iousb_open();   // its buffers are one fixed length
-    if (!io_on) {
-        if (libusb_claim_interface(h, 0) || libusb_set_interface_alt_setting(h, 0, 1)) FAIL("cannot claim the adapter (another copy running?)");
-        st_claimed = 1;
-    }
-    printf("pixel stream through %s\n", io_on ? "IOUSBHost (mapped buffers)" : "libusb");
+    if (libusb_claim_interface(h, 0) || libusb_set_interface_alt_setting(h, 0, 1)) FAIL("cannot claim the adapter (another copy running?)");
+    st_claimed = 1;
     chip_n = chip_printed = 0; chip_total = 0;
     drive_checked = 0;
 
@@ -1437,14 +1383,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     struct pll modepll;
     if (mode_calc(&m, &modepll)) FAIL("cannot reach the %s pixel clock", want);
     for (int i = 0; i < NBUF; i++) {                      // start with black frames
-        if (io_on) {                                      // exactly one frame long: these cannot be resized
-            NSError *e = nil;
-            io_data[i] = [io_intf ioDataWithCapacity:frame_bytes error:&e];
-            bufs[i] = io_data[i].mutableBytes;
-            if (!bufs[i] || ((uintptr_t)bufs[i] & 16383)) { io_wanted = 0; FAIL("could not get USB buffers; will use libusb on the next try"); }
-            memset(bufs[i], 0, frame_bytes);
-        }
-        else { size_t bl = ((size_t)W * H * 3 + 16 + 16383) & ~(size_t)16383; if (posix_memalign((void **)&bufs[i], 16384, bl)) FAIL("out of memory"); memset(bufs[i], 0, bl); }
+        { size_t bl = ((size_t)W * H * 3 + 16 + 16383) & ~(size_t)16383; if (posix_memalign((void **)&bufs[i], 16384, bl)) FAIL("out of memory"); memset(bufs[i], 0, bl); }
         buflen[i] = usb2 && compressed ? black_stream(bufs[i])
                   : comp24 ? finish_stream24(bufs[i], put_run24_end(bufs[i], 0, 0, W * H))
                   : compressed ? finish_stream((uint16_t *)bufs[i], put_run_end((uint16_t *)bufs[i], 0, 0, W * H)) : frame_bytes;
@@ -1463,13 +1402,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         int o = k == SET_720 ? OUT_720 : OUT_16;
         size_t len = (size_t)out_mode[o].hd * out_mode[o].vd * outs[o].bytes_per_pixel;
         for (int i = 0; i < NBUF; i++) {
-            if (io_on) {
-                NSError *e = nil;
-                set_io[k][i] = [io_intf ioDataWithCapacity:len error:&e];
-                set_bufs[k][i] = set_io[k][i].mutableBytes;
-                if (!set_bufs[k][i] || ((uintptr_t)set_bufs[k][i] & 16383)) { fb_possible = 0; break; }
-            }
-            else if (posix_memalign((void **)&set_bufs[k][i], 16384, (len + 16 + 16383) & ~(size_t)16383)) { set_bufs[k][i] = NULL; fb_possible = 0; break; }
+            if (posix_memalign((void **)&set_bufs[k][i], 16384, (len + 16 + 16383) & ~(size_t)16383)) { set_bufs[k][i] = NULL; fb_possible = 0; break; }
             memset(set_bufs[k][i], 0, len);
         }
     }
@@ -1491,7 +1424,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     prog_timing(m, modepll);
     if (io_err) FAIL("USB register access failed");
 
-    if (io_on) [io_pipe clearStallWithError:nil]; else libusb_clear_halt(h, EP_OUT);
+    libusb_clear_halt(h, EP_OUT);
     for (int i = 0; i < nslots; i++) {
         for (int k = 0; k < MAXCH; k++) slots[i].frame[k] = libusb_alloc_transfer(0);
         slots[i].zlp = libusb_alloc_transfer(0);
