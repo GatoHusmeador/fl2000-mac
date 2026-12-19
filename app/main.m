@@ -20,6 +20,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property int ticks, holdoff;                      // holdoff counts 250 ms ticks
 @property BOOL updatePopupOpen;
 @property BOOL sleeping, askedForAccess, noMonitor;
+@property BOOL screensAsleep;                      // every display is asleep: macOS refuses a new virtual display until one wakes
 @property(copy) NSString *weakLink;
 @property(strong) NSMenu *weakMenu;
 @property(strong) NSMenuItem *weakItem;
@@ -61,7 +62,8 @@ static NSArray *kModes, *kColorTitles;
 
     // A menu-bar app is a background app: without this macOS throttles its timers and threads
     // (App Nap) and the USB stream stalls every few seconds.
-    self.activity = [NSProcessInfo.processInfo beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+    // Idle system sleep stays allowed, so an idle Mac can still sleep (and the displays can turn off) overnight.
+    self.activity = [NSProcessInfo.processInfo beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
                                                                   reason:@"Streaming frames to a USB display"];
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     self.q = dispatch_queue_create("fl2000.engine", qa);
@@ -74,6 +76,9 @@ static NSArray *kModes, *kColorTitles;
     NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
     [nc addObserver:self selector:@selector(willSleep:) name:NSWorkspaceWillSleepNotification object:nil];
     [nc addObserver:self selector:@selector(didWake:) name:NSWorkspaceDidWakeNotification object:nil];
+    [nc addObserver:self selector:@selector(screensDidSleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [nc addObserver:self selector:@selector(screensDidWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    self.screensAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0;
     // The stream can start at the lock screen and then get no frames until the user unlocks, so restart it on unlock.
     [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(screenUnlocked:) name:@"com.apple.screenIsUnlocked" object:nil];
 
@@ -392,6 +397,21 @@ static void failAlert(NSString *what, NSString *why) {
     dispatch_async(self.q, ^{ [self endSleep:"wake" delay:12]; });        // 3 s for USB to come back
 }
 
+// With every display asleep macOS cannot create the virtual display, so a start would fail and be retried all night. Wait for a display to wake instead.
+- (void)screensDidSleep:(NSNotification *)n {
+    dispatch_async(self.q, ^{ if (!self.screensAsleep) printf("%s displays asleep: not starting until one wakes\n", NSDate.date.description.UTF8String); self.screensAsleep = YES; });
+}
+- (void)screensDidWake:(NSNotification *)n {
+    dispatch_async(self.q, ^{
+        if (!self.screensAsleep) return;
+        printf("%s displays awake\n", NSDate.date.description.UTF8String);
+        self.screensAsleep = NO;
+        if (self.state == StError) { self.state = StWaiting; self.message = @""; }
+        if (self.holdoff > 4) self.holdoff = 4;                  // a display is back: try soon, not in half a minute
+        [self refreshUI];
+    });
+}
+
 - (void)screenUnlocked:(NSNotification *)n {
     dispatch_async(self.q, ^{
         printf("%s unlock\n", NSDate.date.description.UTF8String);
@@ -424,7 +444,7 @@ static void failAlert(NSString *what, NSString *why) {
         return;
     }
     if (self.holdoff > 0) { self.holdoff--; return; }
-    if (self.sleeping || ![self enabled]) return;
+    if (self.sleeping || self.screensAsleep || ![self enabled]) return;
     if (self.state == StDisabled || self.state == StSleeping) self.state = StWaiting;
     if (self.ticks % 8 != 0) return;                       // look for the adapter every 2 s
     // With no monitor, only ask the adapter whether one has appeared; try a full start now and then in case it cannot tell.
