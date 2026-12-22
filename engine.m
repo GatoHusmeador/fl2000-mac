@@ -91,6 +91,19 @@ static uint32_t i2c_dword(int read, unsigned off, uint32_t data) {
     if (!(st & SC_DONE) || (st & SC_STATUS)) { fprintf(stderr, "i2c off 0x%02x failed, status 0x%08x\n", off, st); io_err = 1; return 0; }
     return read ? fl_rd(R_I2C_RD) : 0;
 }
+// Some HDMI adapters have no IT66121: the FL2000's own VGA output feeds a separate VGA-to-HDMI converter that needs no
+// set-up. Returns 1 if a chip answers at the bridge address (*id = its first four bytes), 0 if none does.
+static int has_bridge = 1;
+static int bridge_probe(uint32_t *id) {
+    for (int attempt = 0; attempt < 3 && !io_err; attempt++) {
+        if (attempt) usleep(100000);
+        fl_wr(R_I2C_SC, SC_DETECT_BITS | BRIDGE | (1u << 7));
+        uint32_t st = 0;
+        for (int i = 0; i < 200 && !io_err; i++) { usleep(5000); st = fl_rd(R_I2C_SC); if (st & SC_DONE) break; }
+        if (!io_err && (st & SC_DONE) && !(st & SC_STATUS)) { *id = fl_rd(R_I2C_RD); return !io_err; }
+    }
+    return 0;
+}
 // The adapter carries a small USB drive with its installers. macOS mounts it, so eject it. It is found through the USB
 // registry, never through its mounted folder: looking at files there makes macOS ask the user for access (#21).
 static NSString *installer_disk(void) {                     // e.g. "disk4", or nil
@@ -200,6 +213,7 @@ void fl_set_audio(int on) { audio_on = on; }
 static void it_wr_bank1(unsigned reg, uint8_t v) { it_upd(0x0F, 1, 1); it_wr(reg & 0xff, v); it_upd(0x0F, 1, 0); }
 static uint8_t it_rd_bank1(unsigned reg) { it_upd(0x0F, 1, 1); uint8_t v = it_rd(reg & 0xff); it_upd(0x0F, 1, 0); return v; }
 static void audio_setup(const char *mode) {
+    if (!has_bridge) return;
     // AVI infoframe: RGB, 16:9, full-range RGB (our pixels are full range), the mode's CEA code
     unsigned vic = !strcmp(mode, "1080p") ? 16 : !strcmp(mode, "1080p30") ? 34 : !strcmp(mode, "1080p50") ? 31 : !strcmp(mode, "720p") ? 4 : !strcmp(mode, "480p") ? 1 : 0;
     int wide = !strncmp(mode, "1080p", 5) || !strcmp(mode, "720p");
@@ -1172,6 +1186,7 @@ static void prog_timing(struct mode m, struct pll modepll) {
     fl_upd(R_USB_LPM, 1u << 13, 1u << 13);
 }
 static void prog_bridge(struct mode m) {
+    if (!has_bridge) return;
     int high = m.clock_khz > 80000;
     it_wr(0xCD, 0x00); it_wr(0xC0, 0x00);
     it_upd(0x0F, 1u << 4, 1u << 4);
@@ -1357,9 +1372,11 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     fl_upd(R_I2C_SC, SC_DETECT_BITS, SC_DETECT_BITS);
     fl_upd(R_CTRL3, 1u << 10, 0);
     fl_upd(R_USB_LPM, (1u << 19) | (1u << 20), (1u << 19) | (1u << 20));
-    uint32_t id = i2c_dword(1, 0, 0);
+    uint32_t id = 0;
+    has_bridge = bridge_probe(&id);
     if (io_err) FAIL("USB register access failed");
-    if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
+    if (!has_bridge) printf("no IT66121 on this adapter: using the VGA output (no HDMI audio set-up)\n");
+    else if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
     // Status bit 0 is the chip's "monitor connected". A monitor that answers with its identity counts too, in case the bit lies.
     if (!edid.valid && !(fl_rd(0x8000) & 1) && !io_err) { snprintf(err, errlen, "no monitor on the adapter's HDMI port"); fl_stop(); return FL_NO_MONITOR; }
@@ -1462,7 +1479,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
 
     prog_bridge(m);
-    if (audio_on) { audio_setup(m.name); usleep(1500000); audio_report(); }
+    if (audio_on && has_bridge) { audio_setup(m.name); usleep(1500000); audio_report(); }
     if (io_err) FAIL("USB register access failed (bridge setup)");
     printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
 

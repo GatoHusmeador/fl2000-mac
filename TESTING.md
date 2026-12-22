@@ -85,6 +85,7 @@ Record the result of each in the release notes or the issue.
 | H20 | Turn all displays off (screen sleep) for 10 minutes with the app running, then wake | The log has no repeating `start failed` lines; at most one restart; the Mac can sleep (see #54) |
 | H21 | Lock the screen for a minute, then unlock | The extra display stays; no `screen unlocked: restarting the stream` for a healthy stream (see #55) |
 | H22 | Start the app with a 1 MB log already in place, twice | The old log is kept (rotated), not deleted |
+| H23 | An HDMI adapter without an IT66121 (for example XTREME XHV1-1056-BLK), USB 3.0, auto mode | The log says `no IT66121 on this adapter`, then `adapter up`; the picture is stable. On an adapter with an IT66121 that line never appears |
 
 Watch the TV while H2 runs: a stall should look like a short flicker, not a long black screen.
 
