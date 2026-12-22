@@ -66,6 +66,7 @@ static void setup_outputs(void) {
 }
 
 static void test_weak_link(void) {
+    edid.valid = 0;                                             // no EDID: the saved settings decide, as before
     setup_outputs();
     cur_out = OUT_FULL;
     double full = out_need(OUT_FULL);
@@ -96,9 +97,47 @@ static void test_weak_link(void) {
     cur_out = OUT_FULL; weak_give_up = FL_GIVE_UP_SPEED; weak_50 = weak_40 = 0;
 }
 
+// A range limits descriptor (tag 0xFD) in the second descriptor slot: vertical Hz, horizontal kHz, maximum pixel clock in 10 MHz.
+static void set_ranges(unsigned vmin, unsigned vmax, unsigned hmin, unsigned hmax, unsigned clk10) {
+    uint8_t *d = edid_raw + 72; memset(d, 0, 18);
+    d[3] = 0xfd; d[5] = vmin; d[6] = vmax; d[7] = hmin; d[8] = hmax; d[9] = clk10; d[10] = 1;
+    parse_range_limits();
+}
+static void test_edid_fallback(void) {
+    usb2 = 0;
+    make_edid(); build_modes(); parse_range_limits();           // lists 1080p50 only, no range limits
+    CHECK(monitor_takes(50) == 1 && monitor_takes(40) == 0 && monitor_takes(30) == 0);
+    setup_outputs(); cur_out = OUT_FULL; weak_give_up = FL_GIVE_UP_SPEED;
+    weak_50 = weak_40 = 0;                                      // the saved settings no longer matter when there is an EDID
+    CHECK(pick_output(out_need(OUT_50) * 1.2) == OUT_50);
+    CHECK(pick_output(out_need(OUT_30) * 1.2) == OUT_720);      // 40 and 30 Hz are not taken: straight to 720p
+    weak_give_up = FL_USE_COMPRESSION;
+    cur_out = OUT_C60; CHECK(pick_output(0) == OUT_C50);        // the compressed ladder skips what the monitor does not take
+    cur_out = OUT_C50; CHECK(pick_output(0) == OUT_720);
+    weak_give_up = FL_GIVE_UP_SPEED; cur_out = OUT_FULL;
+
+    make_edid(); edid_raw[130] = 4;                             // no video block: the mode list has no 1080p50
+    set_ranges(48, 75, 30, 83, 17); build_modes();
+    CHECK(monitor_takes(50) == 1);                              // inside the range limits
+    CHECK(monitor_takes(40) == 0 && monitor_takes(30) == 0);    // below the lowest refresh rate
+    set_ranges(30, 75, 30, 90, 14);                             // pixel clock limit 140 MHz: 1080p50 needs 148.5
+    CHECK(monitor_takes(50) == 0 && monitor_takes(40) == 1 && monitor_takes(30) == 1);
+    set_ranges(30, 75, 30, 40, 17);                             // line rate up to 40 kHz: 1080p30 (34 kHz) fits, 40 Hz (45 kHz) does not
+    CHECK(monitor_takes(30) == 1 && monitor_takes(40) == 0);
+    make_edid(); edid_raw[130] = 4; set_ranges(0, 45, 30, 83, 17); edid_raw[72 + 4] = 0x02; parse_range_limits();   // maximum + 255
+    CHECK(edid.vmax == 300 && edid.vmin == 0);
+
+    edid.valid = 0;                                             // no EDID: unknown, the saved setting decides
+    CHECK(monitor_takes(50) == -1);
+    setup_outputs(); weak_50 = 1; weak_40 = 0; cur_out = OUT_FULL;
+    CHECK(pick_output(out_need(OUT_50) * 1.2) == OUT_50);
+    CHECK(pick_output(out_need(OUT_30) * 1.2) == OUT_30);
+    weak_50 = weak_40 = 0;
+}
+
 int main(void) {
     @autoreleasepool {
-        test_versions(); test_modes(); test_weak_link();
+        test_versions(); test_modes(); test_weak_link(); test_edid_fallback();
     }
     printf("%d checks, %d failed\n", ran, failed);
     return failed != 0;
