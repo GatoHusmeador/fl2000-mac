@@ -444,6 +444,7 @@ static volatile unsigned long late_events;
 struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long cap; uint64_t at; unsigned long seq; };
 static struct late_rec late_ring[32];
 static volatile unsigned long late_n; static unsigned long late_printed, late_last_cap, late_bus, late_host;
+static uint64_t summary_at; static unsigned long summary_real, summary_rep;   // the 5-minute summary: when it was last printed, and the counts then
 static unsigned long adapt_seen; static uint64_t adapt_calm;
 static volatile uint64_t settle_until;                     // late frames during start-up warm-up do not count
 // Color tint: f.lux, Night Shift and friends set a gamma table on the display. The capture is taken
@@ -1560,7 +1561,7 @@ retry_virtual_display:;
     st_stream = 1;
     settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 8000000000ull;
     weak_from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + WEAK_WARMUP_NS;
-    adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0;
+    adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0; summary_at = 0; summary_real = summary_rep = 0;
     fw_armed_at = frames_done;                       // set-up is done: a stream that is already stuck restarts at once
     printf("virtual display %u is live\n", vid); fflush(stdout);
     // Reading the status acknowledges the chip's reports, so that the next change sends a new one.
@@ -1696,7 +1697,6 @@ static void dump_stalled(int n) {
     if (f) { fwrite(bufs[oldest->buf], 1, len, f); fclose(f); }
     printf("  stalled frame: %d in flight, oldest %u KB stuck for %.0f ms, saved to %s\n", infl, len / 1024, age / 1e6, f ? p.UTF8String : "(could not write)");
 }
-static uint64_t summary_at = 0; static unsigned long summary_real = 0, summary_rep = 0;
 static void periodic_summary(void) {      // one line every 5 minutes: how often the frames were late, and the display delay
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!summary_at) { summary_at = now; return; }
