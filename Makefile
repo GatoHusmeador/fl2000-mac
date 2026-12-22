@@ -28,6 +28,14 @@ $(APP): app/main.m app/Info.plist app/icons/AppIcon.icns $(wildcard app/icons/me
 	install_name_tool -add_rpath @executable_path/../Frameworks $(APP)/Contents/MacOS/FL2000Display
 	codesign --force --deep --sign - --identifier com.gatohusmeador.fl2000display $(APP)
 
+# A copy for testing that macOS treats as a different app: its own name and bundle identifier, so Screen Recording
+# permission for it does not mix with the installed FL2000 Display. Never release this one.
+TESTAPP = FL2000 Display - Test Build.app
+test-app: $(APP)
+	rm -rf "$(TESTAPP)" && cp -R $(APP) "$(TESTAPP)"
+	/usr/libexec/PlistBuddy -c "Set :CFBundleName FL2000 Display - Test Build" -c "Set :CFBundleDisplayName FL2000 Display - Test Build" -c "Set :CFBundleIdentifier com.gatohusmeador.fl2000display.test" "$(TESTAPP)/Contents/Info.plist"
+	codesign --force --deep --sign - --identifier com.gatohusmeador.fl2000display.test "$(TESTAPP)"
+
 tools/probe: tools/probe.c
 	clang -O2 -Wall $(INC) $< $(LIBS) -o $@
 
@@ -51,7 +59,7 @@ tools/nightshade_status: tools/nightshade_status.m
 	clang -fobjc-arc -O2 $< -framework Foundation -o $@
 
 clean:
-	rm -rf usbdisplay engine.o $(APP) tools/probe tools/i2c_id tools/nightshade_status tools/gpucomp_test tests/unit_test
+	rm -rf usbdisplay engine.o $(APP) "$(TESTAPP)" tools/probe tools/i2c_id tools/nightshade_status tools/gpucomp_test tests/unit_test
 
 # Quick gate before a release (see TESTING.md): builds with warnings as errors,
 # and refuses test switches in the release code.
