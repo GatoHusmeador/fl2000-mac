@@ -1104,6 +1104,7 @@ static unsigned gpu_encode_rows(CVPixelBufferRef pb, int idx, unsigned unit) {
 }
 
 static void emit_frame(CVPixelBufferRef pb);
+static SCStream *stream;                                    // the running capture
 @interface Cap : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 @implementation Cap
@@ -1123,7 +1124,7 @@ static void emit_frame(CVPixelBufferRef pb);
 }
 - (void)stream:(SCStream *)st didStopWithError:(NSError *)e {
     printf("capture stopped: %s\n", e.localizedDescription.UTF8String); fflush(stdout);
-    cap_dead = 1;
+    if (st == stream) cap_dead = 1;                           // not for an earlier attempt that start-up has already replaced
 }
 @end
 // Convert or compress a captured picture into a free buffer and make it the next one sent. Capture queue only.
@@ -1154,7 +1155,6 @@ static void emit_frame(CVPixelBufferRef pb) {
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
 static SCStreamConfiguration *scfg;
-static SCStream *stream;
 static Cap *cap;
 static int st_ctx, st_h, st_claimed, st_thread, st_slots, st_stream;
 
@@ -1637,22 +1637,40 @@ retry_virtual_display:;
     }
     if (serr || !target) FAIL("cannot capture the virtual display: %s. Allow Screen Recording in System Settings > Privacy & Security",
                               serr ? serr.localizedDescription.UTF8String : "not offered");
-    SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-    cfg.width = W; cfg.height = H; cfg.scalesToFit = YES; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
-    cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = capture_depth_for_level(buf_level) + fb_possible; cfg.showsCursor = YES; scfg = cfg;
-    cap = [[Cap alloc] init];
-    stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
-    NSError *e2 = nil;
-    // Must be a SERIAL queue: on a concurrent one, two frames arriving together during animation
-    // could be written into the same buffer while it is being sent.
-    if (!capq) capq = dispatch_queue_create("fl2000.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-    [stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:capq error:&e2];
-    if (e2) FAIL("capture setup failed: %s", e2.localizedDescription.UTF8String);
-    __block NSError *se = nil; dispatch_semaphore_t s2 = dispatch_semaphore_create(0);
-    [stream startCaptureWithCompletionHandler:^(NSError *e) { se = e; dispatch_semaphore_signal(s2); }];
-    if (wait_sem(s2, 10)) FAIL("capture did not start");
-    if (se) FAIL("capture start failed: %s", se.localizedDescription.UTF8String);
+    // Right after a login or reboot macOS may offer the display but not yet be ready to capture it (the start never completes,
+    // or fails with "Failed to find any displays"). Try again a few times, looking the display up afresh, before giving up.
+    for (int attempt = 0; ; attempt++) {
+        SCContentFilter *f = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        cfg.width = W; cfg.height = H; cfg.scalesToFit = YES; cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.colorSpaceName = kCGColorSpaceSRGB;
+        cfg.minimumFrameInterval = CMTimeMake(1, 60); cfg.queueDepth = capture_depth_for_level(buf_level) + fb_possible; cfg.showsCursor = YES; scfg = cfg;
+        cap = [[Cap alloc] init];
+        stream = [[SCStream alloc] initWithFilter:f configuration:cfg delegate:cap];
+        NSError *e2 = nil;
+        // Must be a SERIAL queue: on a concurrent one, two frames arriving together during animation
+        // could be written into the same buffer while it is being sent.
+        if (!capq) capq = dispatch_queue_create("fl2000.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        [stream addStreamOutput:cap type:SCStreamOutputTypeScreen sampleHandlerQueue:capq error:&e2];
+        if (e2) FAIL("capture setup failed: %s", e2.localizedDescription.UTF8String);
+        __block NSError *se = nil; dispatch_semaphore_t s2 = dispatch_semaphore_create(0);
+        [stream startCaptureWithCompletionHandler:^(NSError *e) { se = e; dispatch_semaphore_signal(s2); }];
+        int timed_out = wait_sem(s2, 10);
+        if (!timed_out && !se) break;
+        if (attempt >= 2) {
+            if (timed_out) FAIL("capture did not start");
+            FAIL("capture start failed: %s", se.localizedDescription.UTF8String);
+        }
+        printf("capture did not start (%s); trying again\n", timed_out ? "no answer in 10 s" : se.localizedDescription.UTF8String); fflush(stdout);
+        [stream stopCaptureWithCompletionHandler:^(NSError *e) { (void)e; }];
+        stream = nil; cap = nil;
+        usleep(3000000);
+        dispatch_semaphore_t sem2 = dispatch_semaphore_create(0); __block SCDisplay *fresh = nil;
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *c, NSError *e) {
+            (void)e; for (SCDisplay *dd in c.displays) if (dd.displayID == vid) fresh = dd;
+            dispatch_semaphore_signal(sem2);
+        }];
+        if (!wait_sem(sem2, 10) && fresh) target = fresh;
+    }
     st_stream = 1;
     settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 8000000000ull;
     weak_from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + WEAK_WARMUP_NS;
