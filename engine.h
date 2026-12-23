@@ -52,6 +52,8 @@ int fl_monitor_present(void);
 enum fl_weak { FL_GIVE_UP_SPEED = 0, FL_GIVE_UP_SHARPNESS, FL_GIVE_UP_COLOR, FL_USE_COMPRESSION };
 // 1 if the running stream is on a USB 2 link, where none of this applies.
 int fl_usb2(void);
+// 1 if the monitor's EDID was read at the last start: the fallback refresh rates then come from the monitor, not from a setting.
+int fl_monitor_lists_rates(void);
 void fl_set_weak(int give_up, int allow_40, int allow_50);
 // NULL while sending what was asked for; otherwise what is being sent because the link is too slow. The engine only
 // steps down; the next fl_start() checks the link again.

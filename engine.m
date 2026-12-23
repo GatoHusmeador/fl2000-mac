@@ -605,6 +605,7 @@ static void load_set(int n);                                 // defined further 
 static void set_level(int n);
 void fl_set_weak(int give_up, int allow_40, int allow_50) { weak_give_up = give_up; weak_40 = allow_40; weak_50 = allow_50; }
 int fl_usb2(void) { return usb2; }
+int fl_monitor_lists_rates(void) { return edid.valid; }
 const char *fl_weak_link(void) { return cur_out == OUT_FULL ? NULL : outs[cur_out].label; }
 
 // The chip reports events on a 1-byte interrupt endpoint (0x83 on interface 2). Read it and log it so each late frame can be matched with what the chip itself says. Optional: no
