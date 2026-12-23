@@ -116,6 +116,10 @@ static NSArray *kModes, *kColorTitles;
 - (void)buildMenu {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSMenu *m = [[NSMenu alloc] init];
+    if ([self isTestBuild]) {
+        NSMenuItem *t = [[NSMenuItem alloc] initWithTitle:@"TEST BUILD: not the released app" action:nil keyEquivalent:@""];
+        t.enabled = NO; [m addItem:t]; [m addItem:NSMenuItem.separatorItem];
+    }
     self.statusLine = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
     self.statusLine.enabled = NO;
     [m addItem:self.statusLine];
@@ -178,6 +182,7 @@ static NSArray *kModes, *kColorTitles;
         if (img) { img.template = YES; img.size = NSMakeSize(18, 18); img.accessibilityDescription = @"FL2000 Display"; }
         else img = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:@"FL2000 Display"];
         self.item.button.image = img;
+        if ([self isTestBuild]) self.item.button.title = @" TEST";
         self.weakItem.hidden = self.usb2;                   // USB 2 has only the one compressed mode
         self.enableItem.state = [self enabled] ? NSControlStateValueOn : NSControlStateValueOff;
         self.audioItem.state = [self audioOn] ? NSControlStateValueOn : NSControlStateValueOff;
@@ -204,6 +209,8 @@ static NSString *const kReleasesAPI = @"https://api.github.com/repos/GatoHusmead
 static NSString *const kProjectURL = @"https://github.com/GatoHusmeador/fl2000-mac";
 - (NSString *)version { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?"; }
 // The build is the commit it was made from (set when the app is built), so a report says exactly which code ran.
+// A test build (make test-app) has its own bundle id ending in ".test"; it says so in the menu bar, the menu and About.
+- (BOOL)isTestBuild { return [NSBundle.mainBundle.bundleIdentifier hasSuffix:@".test"]; }
 - (NSString *)build { return [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?"; }
 - (void)lookForUpdate:(void (^)(NSString *latest, NSString *url, NSString *zip, NSString *error))done {
     NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:kReleasesAPI]];
@@ -319,7 +326,7 @@ static void failAlert(NSString *what, NSString *why) {
 }
 - (void)showAbout:(id)s {
     NSAlert *a = [[NSAlert alloc] init];
-    a.messageText = [NSString stringWithFormat:@"FL2000 Display %@ (build %@)", [self version], [self build]];
+    a.messageText = [NSString stringWithFormat:@"FL2000 Display %@ (build %@)%@", [self version], [self build], [self isTestBuild] ? @" - TEST BUILD" : @""];
     a.informativeText = @"A user-space driver for Fresco Logic FL2000 USB 3.0 to HDMI adapters on Apple Silicon.\nGPL-2.0. Not affiliated with Fresco Logic.\n\n" "https://github.com/GatoHusmeador/fl2000-mac";
     [a addButtonWithTitle:@"OK"]; [a addButtonWithTitle:@"Open Project Page"];
     [NSApp activateIgnoringOtherApps:YES];

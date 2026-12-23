@@ -128,6 +128,7 @@ Used when a change might alter timing or reliability. This is the method that fo
 4. Count per run: hard stalls, late frames (and which were real stalls), CPU. For a forced mode switch, use at least 48 switches per side.
 5. Report the counts and a two-sided p-value, and say when the numbers are too small to settle it.
 Test switches for forcing switches or choosing a path live in a scratch copy, never on `main`.
+Run a test build of the app with `make test-app`: it is named "FL2000 Display - Test Build" and has its own bundle identifier, so its Screen Recording permission (allowed once in System Settings) is kept apart from the installed app's. Quit the installed app first: only one program can hold the adapter.
 
 ## 7. Adding a test
 
