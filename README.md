@@ -158,6 +158,8 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 ## Tested
 
 - Adapter: FL2000 `1d5c:2000` with IT66121 HDMI bridge, USB 3.0 SuperSpeed (5 Gb/s).
+- Adapter without an IT66121: XTREME XHV1-1056-BLK (`1d5c:2000`), USB 3.0, on an M2 Pro MacBook Pro. It shows a picture;
+  HDMI audio is not set up on this kind of adapter.
 - Mac: MacBook Pro 13" M1 (MacBookPro17,1), macOS 27.0.1.
 - Dell U2424H (1080p) on HDMI, at 24-bit raw with adaptive buffering: video, window dragging, moving windows between
   screens, and resolution switching, checked by eye. Night Shift and color match with an identical monitor also checked.
@@ -209,7 +211,9 @@ but did not remove it: on Windows it is mostly stable, not perfect.
   temperature-based approximation as the fallback); f.lux uses the gamma table it sets.
 
 **Hardware and software**
-- Only FL2000 + IT66121 is supported; the program stops if the bridge ID is different. VGA dongles, other bridges,
+- Supported: FL2000 + IT66121, and HDMI adapters where nothing answers at the IT66121's address, which are driven through
+  the FL2000's VGA output without HDMI audio set-up (tested on one adapter). The program stops if a different chip answers
+  at that address. VGA dongles, other bridges,
   multiple adapters and Intel Macs are untested.
 - Uses the **private `CGVirtualDisplay`, CoreBrightness and ScreenCaptureKit APIs**, which Apple can change at any time.
 - The adapter can stop giving a picture after a long test run or heat-up, while the app still shows it as running. Unplug
