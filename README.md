@@ -234,8 +234,10 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 **Hardware and software**
 - Supported: FL2000 + IT66121, and HDMI adapters where nothing answers at the IT66121's address, which are driven through
-  the FL2000's VGA output without HDMI audio set-up (tested on one adapter). The program stops if a different chip answers
-  at that address. VGA dongles, other bridges,
+  the FL2000's VGA output without HDMI audio set-up. That support was written and tested by its contributor on one adapter
+  (an M2 Pro MacBook Pro); the maintainer's adapter has the IT66121, so the greyed-out HDMI audio menu item on such an
+  adapter (0.4.11) and the 0.4.11 weak-link and EDID changes there have not been checked. Reports are welcome. The program
+  stops if a different chip answers at that address. VGA dongles, other bridges,
   multiple adapters and Intel Macs are untested.
 - Uses the **private `CGVirtualDisplay`, CoreBrightness and ScreenCaptureKit APIs**, which Apple can change at any time.
 - The adapter can stop giving a picture after a long test run or heat-up, while the app still shows it as running. Unplug
