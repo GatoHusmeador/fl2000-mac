@@ -186,6 +186,8 @@ static NSArray *kModes, *kColorTitles;
         self.weakItem.hidden = self.usb2;                   // USB 2 has only the one compressed mode
         self.enableItem.state = [self enabled] ? NSControlStateValueOn : NSControlStateValueOff;
         self.audioItem.state = [self audioOn] ? NSControlStateValueOn : NSControlStateValueOff;
+        // no IT66121: the engine sets up no HDMI audio (the item is greyed out in validateMenuItem:)
+        self.audioItem.title = fl_has_bridge() ? @"HDMI audio (choose \"HZD100\" in Sound settings)" : @"HDMI audio (not available on this adapter)";
         NSInteger give = [self.d integerForKey:@"weakGiveUp"];
         NSInteger hz = MAX((NSInteger)30, [self.d integerForKey:@"weakHz"]);
         BOOL below = NO;                                    // the refresh rate part, under the separator
@@ -199,6 +201,7 @@ static NSArray *kModes, *kColorTitles;
     });
 }
 
+- (BOOL)validateMenuItem:(NSMenuItem *)item { return item == self.audioItem ? fl_has_bridge() != 0 : YES; }
 - (BOOL)audioOn { return [self.d objectForKey:@"audio"] ? [self.d boolForKey:@"audio"] : YES; }   // HDMI mode + audio is on unless switched off
 - (void)toggleAudio:(id)s {
     [self.d setBool:![self audioOn] forKey:@"audio"];
