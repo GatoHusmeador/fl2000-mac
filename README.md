@@ -265,6 +265,9 @@ Thanks to [Fresco Logic's FL2000 repository](https://github.com/FrescoLogic/FL20
 driver for this adapter, and to [klogg/fl2000_drm](https://github.com/klogg/fl2000_drm) (GPL-2.0), another open-source driver
 for it. Neither is affiliated with this project.
 
+Thanks to [mackybean](https://github.com/mackybean) for support for adapters without an IT66121, which are driven through the
+FL2000's VGA output (#72, 0.4.11): the diagnosis, the code and the tests on their own adapter.
+
 The app bundle includes a copy of [libusb](https://libusb.info) (LGPL-2.1). Both licence texts are inside the app.
 
 Not affiliated with Fresco Logic, ITE or Apple. All trademarks belong to their owners.
