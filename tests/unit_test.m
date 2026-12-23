@@ -41,7 +41,7 @@ static void make_edid(void) {
 static void test_modes(void) {
     usb2 = 0; make_edid(); build_modes();
     CHECK(has_mode("1080p"));                                   // the EDID's 1080p60 keeps the built-in name
-    CHECK(has_mode("720p"));                                    // not listed by this EDID, kept as the last step of the weak-link ladder
+    CHECK(!has_mode("720p"));                                   // not listed by this EDID, so not offered
     CHECK(!has_mode("480p"));                                   // built-in modes the EDID does not list are not offered
     CHECK(!has_mode("1600x900") && !has_mode("1344x1008"));
     CHECK(has_mode("1024x768"));                                // from the established-timing bit
@@ -54,9 +54,19 @@ static void test_modes(void) {
     edid.valid = 0; build_modes();                              // no EDID: only the built-in modes
     CHECK(has_mode("1080p") && has_mode("720p") && has_mode("480p") && !has_mode("1024x768"));
 
+    // The last step of the weak-link ladder: 720p60 if the monitor lists it, else the largest listed mode below it.
+    struct mode lr;
+    CHECK(last_resort_mode(&lr) && !strcmp(lr.name, "720p"));   // no EDID
+    make_edid(); build_modes();
+    CHECK(last_resort_mode(&lr) && !strcmp(lr.name, "1024x768"));   // 720p not listed: 1024x768 is the largest below it
+    add_mode(modes[0]);                                         // the monitor now lists 720p60
+    CHECK(last_resort_mode(&lr) && !strcmp(lr.name, "720p"));
+    make_edid(); edid_raw[36] = 0; build_modes();               // only 1080p modes listed: nothing below 720p
+    CHECK(!last_resort_mode(&lr));
+
     usb2 = 1; make_edid(); build_modes();                       // USB 2.0 carries 720p60 at most
     for (int i = 0; i < navail; i++) CHECK(avail[i].hd * avail[i].vd <= 1280 * 720 && mode_hz(&avail[i]) <= 60);
-    CHECK(has_mode("720p")); CHECK(!has_mode("1080p"));
+    CHECK(!has_mode("1080p")); CHECK(has_mode("1024x768"));
     usb2 = 0;
 }
 

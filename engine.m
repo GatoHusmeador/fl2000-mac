@@ -399,15 +399,33 @@ static void build_modes(void) {
     if (b[36] & 0x02) add_by_size(1024, 768, 75);
     if (b[36] & 0x01) add_by_size(1280, 1024, 75);
     // The list is what the monitor lists. A built-in timing replaces the matching EDID mode (same size and rate), so names
-    // such as "1080p" and saved choices stay the same. 720p60 is always kept: the weak-link ladder ends there.
+    // such as "1080p" and saved choices stay the same.
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) {
         const struct mode *m = &modes[i];
         if (!builtin_offered(m)) continue;
         int j = 0;
         while (j < navail && !(avail[j].hd == m->hd && avail[j].vd == m->vd && mode_hz(&avail[j]) == mode_hz(m))) j++;
         if (j < navail) avail[j] = *m;
-        else if (!strcmp(m->name, "720p")) add_mode(*m);
     }
+}
+// The last step of the weak-link ladder (needs the least of all outputs): 720p60, or, if the monitor's EDID does not list
+// it, the largest listed mode below 720p (60 Hz first). Returns 0 if there is none.
+static int last_resort_mode(struct mode *out) {
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, "720p")) *out = modes[i];
+    if (!edid.valid) return 1;
+    int best = -1;
+    for (int i = 0; i < navail; i++) {
+        if (avail[i].hd == out->hd && avail[i].vd == out->vd && mode_hz(&avail[i]) == mode_hz(out)) return 1;
+        unsigned px = avail[i].hd * avail[i].vd;
+        if (px >= out->hd * out->vd) continue;
+        if (best < 0) { best = i; continue; }
+        unsigned bp = avail[best].hd * avail[best].vd;
+        int b60 = mode_hz(&avail[best]) == 60, a60 = mode_hz(&avail[i]) == 60;
+        if (a60 != b60 ? a60 : px > bp) best = i;
+    }
+    if (best < 0) return 0;
+    *out = avail[best];
+    return 1;
 }
 
 static void set_pll(const struct pll *p) {
@@ -1387,7 +1405,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
     if (usb2 && m.hd * m.vd > USB2_MAX_PIXELS) {            // the saved choice stays: it applies again on a USB 3 port
         printf("USB 2 link: %s does not fit, using 720p\n", m.name);
-        for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, "720p")) m = modes[i];
+        last_resort_mode(&m);
     }
     cur_mode = m.name; cur_hz = mode_hz(&m);
     desk_w = m.hd; desk_h = m.vd; cur_out = OUT_FULL; out_hz = cur_hz; cur_set = SET_FULL; fb_possible = 0; chk_at = 0; chk_slow = 0;
@@ -1408,7 +1426,8 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     for (int o = 0; o < NOUT; o++) {
         out_ok[o] = 0;
         for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, outs[o].mode)) out_mode[o] = modes[i];
-        mode_quiet = 1; out_ok[o] = !mode_calc(&out_mode[o], &out_pll[o]); mode_quiet = 0;
+        int have = o == OUT_720 ? last_resort_mode(&out_mode[o]) : 1;
+        mode_quiet = 1; out_ok[o] = have && !mode_calc(&out_mode[o], &out_pll[o]); mode_quiet = 0;
     }
     if (!out_ok[OUT_720]) fb_possible = 0;
     for (int k = SET_720; fb_possible && k < NSET; k++) {
