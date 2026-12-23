@@ -488,6 +488,7 @@ static void failAlert(NSString *what, NSString *why) {
     fl_set_libusb_rt([self.d objectForKey:@"libusbrt"] ? [self.d boolForKey:@"libusbrt"] : YES);   // libusb's own thread runs real-time unless `libusbrt` is false
     fl_set_audio([self audioOn]);                    // hidden, experimental: HDMI mode + audio setup
     fl_set_depth((int)[self.d integerForKey:@"depth"]);           // hidden: fixed frames in flight (2-6), 0 = adaptive
+    fl_set_ignore_edid([self.d boolForKey:@"ignoreEDID"]);        // hidden: defaults write <bundle id> ignoreEDID -bool YES
     fl_set_weak((int)[self.d integerForKey:@"weakGiveUp"], [self.d integerForKey:@"weakHz"] >= 40, [self.d integerForKey:@"weakHz"] >= 50);
     int rc = fl_start([[self mode] UTF8String], (enum fl_format)c, err, sizeof err);
     BOOL was = self.noMonitor;

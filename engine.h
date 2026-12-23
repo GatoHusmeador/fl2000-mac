@@ -53,6 +53,8 @@ enum fl_weak { FL_GIVE_UP_SPEED = 0, FL_GIVE_UP_SHARPNESS, FL_GIVE_UP_COLOR, FL_
 // 1 if the running stream is on a USB 2 link, where none of this applies.
 int fl_usb2(void);
 void fl_set_weak(int give_up, int allow_40, int allow_50);
+// 1 = act as if the monitor gave no EDID (built-in modes, the saved refresh-rate setting). For monitors with a wrong EDID. Takes effect at the next fl_start().
+void fl_set_ignore_edid(int on);
 // NULL while sending what was asked for; otherwise what is being sent because the link is too slow. The engine only
 // steps down; the next fl_start() checks the link again.
 const char *fl_weak_link(void);

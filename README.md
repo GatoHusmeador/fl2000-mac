@@ -115,7 +115,9 @@ Arrange the display in System Settings > Displays like any other monitor.
 Hidden overrides for troubleshooting (`defaults write com.gatohusmeador.fl2000display ...`): `format` (0 compressed,
 1 16-bit dithered, 2 16-bit, 3 24-bit raw, 4 compressed 24-bit experimental, 5 auto), `deepbuf` (true = always the
 deep queue, false = always the short queue with about 30 ms less delay but more flicker risk; unset = adaptive),
-and `chunks` (split each frame into N USB transfers, experimental).
+`chunks` (split each frame into N USB transfers, experimental), and `ignoreEDID` (true = act as if the monitor gave no
+EDID: the built-in modes are offered and the saved refresh-rate setting decides the weak-link fallback. For a monitor, TV or
+converter whose EDID is wrong; the display then shows a generic name in System Settings; takes effect at the next start).
 
 ## Command line
 
