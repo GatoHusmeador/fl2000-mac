@@ -225,6 +225,7 @@ static void it_upd(unsigned reg, uint8_t mask, uint8_t val) {
 // I2S with an external 256fs clock, following the open Linux IT66121 driver.
 static int audio_on = 0;
 void fl_set_audio(int on) { audio_on = on; }
+int fl_has_bridge(void) { return has_bridge; }
 static void it_wr_bank1(unsigned reg, uint8_t v) { it_upd(0x0F, 1, 1); it_wr(reg & 0xff, v); it_upd(0x0F, 1, 0); }
 static uint8_t it_rd_bank1(unsigned reg) { it_upd(0x0F, 1, 1); uint8_t v = it_rd(reg & 0xff); it_upd(0x0F, 1, 0); return v; }
 static void audio_setup(const char *mode) {

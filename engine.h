@@ -25,6 +25,8 @@ void fl_set_buffering(int deep);
 void fl_set_depth(int n);
 void fl_jitter_stats(unsigned long *over20);                        // completion gaps over 20 ms since the last call
 void fl_set_audio(int on);                                         // experimental: HDMI signalling + audio setup (needs sound playing to the adapter's USB audio device)
+// 0 if the adapter has no IT66121 HDMI bridge (the VGA output is used, with no HDMI audio set-up). Known after the first start; 1 before.
+int fl_has_bridge(void);
 void fl_set_libusb_rt(int on);                                   // give libusb's own thread real-time scheduling
 void fl_latency_stats(double *avg_ms, double *max_ms, unsigned long *n);   // capture -> transfer done, since the last call
 
