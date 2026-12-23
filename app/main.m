@@ -191,7 +191,7 @@ static NSArray *kModes, *kColorTitles;
         BOOL below = NO;                                    // the refresh rate part, under the separator
         for (NSMenuItem *it in self.weakMenu.itemArray) {
             below = below || it.isSeparatorItem;
-            it.hidden = below && give != FL_GIVE_UP_SPEED && give != FL_USE_COMPRESSION;
+            it.hidden = below && ((give != FL_GIVE_UP_SPEED && give != FL_USE_COMPRESSION) || fl_monitor_lists_rates());   // the monitor's EDID decides the rates
             if (it.action == @selector(pickWeak:)) it.state = it.tag == give ? NSControlStateValueOn : NSControlStateValueOff;
             if (it.action == @selector(pickRate:)) it.state = it.tag == hz ? NSControlStateValueOn : NSControlStateValueOff;
         }
