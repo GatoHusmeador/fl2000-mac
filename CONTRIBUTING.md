@@ -28,6 +28,7 @@ Thanks for helping. This is a macOS driver and menu-bar app for the FL2000 USB 3
 - By contributing you agree your work is released under GPL-2.0.
 - Do not add anything derived from the vendor's Windows driver: no files, no disassembly, no decompiler output, no USB captures, and do not describe what such material shows. Fresco Logic's public GPL-2.0 Linux driver may be quoted with credit.
 - Only code you wrote, or code with a compatible licence and a clear source. `make check` rejects binaries, other file types, licence notices that do not fit and new libraries. It cannot tell where hand-written code came from, so that is on you.
+- You keep the copyright on what you write, released under GPL-2.0. You can add yourself to [CONTRIBUTORS.md](CONTRIBUTORS.md) in your PR.
 - If you used an AI assistant, say so in the PR. You are still responsible for the licence and for having tested it.
 
 ## Rules for text (commits, PRs, issues)

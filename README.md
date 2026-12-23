@@ -268,6 +268,8 @@ for it. Neither is affiliated with this project.
 Thanks to [mackybean](https://github.com/mackybean) for support for adapters without an IT66121, which are driven through the
 FL2000's VGA output (#72, 0.4.11): the diagnosis, the code and the tests on their own adapter.
 
+Everyone who has contributed is listed in [CONTRIBUTORS.md](CONTRIBUTORS.md).
+
 The app bundle includes a copy of [libusb](https://libusb.info) (LGPL-2.1). Both licence texts are inside the app.
 
 Not affiliated with Fresco Logic, ITE or Apple. All trademarks belong to their owners.
