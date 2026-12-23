@@ -8,8 +8,17 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Current release: [0.4.10](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
+> **Current release: [0.4.11](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
 > Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
+
+## New in 0.4.11
+
+- **Adapters without an IT66121 now start** (the FL2000's VGA output feeds a separate converter). They used to fail at start-up and retry forever; the app now skips the bridge and HDMI audio set-up (#72, contributed by mackybean). The HDMI audio menu item is greyed out on those adapters (#85).
+- **The weak-link fallback and the resolution list follow the monitor's EDID.** It steps down only to 50, 40 or 30 Hz if the monitor lists that rate (#69), the "Lower refresh rate to use" menu is hidden while an EDID decides (#81), and the list offers the modes the EDID lists (#73). The last step is 720p, or the largest listed mode below it.
+- **A USB plug-in no longer drops the picture to 50 Hz for the rest of the session** (#68). The one-time blip itself is not avoidable.
+- **The capture start retries** a few times, for the first start after a reboot (#70; not confirmed on a real reboot yet). **The 5-minute summary no longer prints a wrapped number** after a restart (#71).
+- **Hidden `ignoreEDID` setting** for a monitor, TV or converter with a wrong EDID (#82).
+- For contributors: `make test-app` builds a test copy with its own name and permission entry, marked TEST in the menu bar (#75).
 
 ## New in 0.4.10
 
@@ -62,18 +71,18 @@ down, at start-up or while running. Choose what gives way in the menu under **Wh
 
 | Choice | What you get |
 |---|---|
-| **Sharp picture** (default) | 1080p in full color at 30 Hz, or up to 40 or 50 Hz if you pick that and your screen shows it |
+| **Sharp picture** (default) | 1080p in full color at a lower refresh rate: 50, 40 or 30 Hz, whichever your monitor lists (read from its EDID) |
 | **Smooth picture** | 720p at 60 Hz in full color |
 | **Sharp and smooth** | 1080p at 60 Hz in dithered 16-bit color |
 | **Compressed (experimental)** | 1080p in full color, compressed; it can freeze for a moment now and then, and lowers the refresh rate if it must |
 
-720p is the last resort for all of them. The app only steps **down**: replug the adapter to have the link checked again.
+720p is the last resort for all of them (or the largest mode below it that your monitor lists, if it does not list 720p). The app only steps **down**: replug the adapter to have the link checked again.
 A change of size or refresh rate blanks the screen for a moment. This is for USB 3 only.
 
 ## Not finished
 
 - **Very slow paths.** A path too slow even for 720p raw still fails.
-- Not supported: DDC/CI input switching (#2), other FL2000 variants, multiple adapters.
+- Not supported: DDC/CI input switching (#2: closed, no way found through this adapter), other FL2000 variants, multiple adapters.
 
 ## Updates
 
@@ -182,6 +191,13 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - 0.4.10, USB 3.0 direct port, 1080p60 raw: 10 minutes with 0 stalls and 0 late frames; adapter replug; quit and restart;
   displays off for 10 minutes and for a whole night with no failed starts (the picture was back within 15 s of the wake);
   lock and unlock with no restart; sleep and wake of the Mac. Not run: the weak-link fallback, USB 2.0 and a 24-hour soak.
+- 0.4.11 (commit `7773427`), USB 3.0 through a hub, 1080p60 raw, one adapter with an IT66121: 49 unit tests; 10 minutes with
+  0 stalls and 0 late frames; adapter power cycle (back in 49 s); quit and restart; quit while starting (7 cases); resolution
+  changes; lock and unlock; Mac sleep and wake (longest about 90 minutes); displays off for 10 minutes with the Mac awake;
+  Night Shift; the forced weak-link steps on all three settings; and a USB drive plugged in three times, where 0.4.10 then
+  dropped to 50 Hz and 0.4.11 did not. Not run: USB 2.0, a monitor with no or a wrong EDID, the first start after a real
+  reboot (#70), and an adapter without the IT66121 on this Mac. The 24-hour soak was started on this build and is not
+  reported here.
 - Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. The extra display appears only after you
   unlock.
 
@@ -198,9 +214,13 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - Some USB-C converters and docks connect at 5 Gbps but cannot carry uncompressed 1080p60; the app then steps down (see
   [Weak USB 3 connections](#weak-usb-3-connections)). Another port or path may carry it in full.
 
+- **Plugging a USB drive into another port on the same Mac blips the screen once** (the picture flashes). Unplugging does
+  not. The app restarts the stream within about a quarter of a second, and since 0.4.11 the late frames that follow are not
+  read as a weak link. We are not chasing a way to avoid the blip itself.
+
 **Picture**
 - The compressed formats are lossy or limited (15-bit, or 8-8-7 bits for compressed 24-bit) and can show banding.
-- Modes from the monitor's EDID are new and tested on one monitor; interlaced modes and anything above 1920x1080 are
+- The resolution list is what the monitor's EDID lists (tested on one monitor; with no EDID the built-in modes are offered); interlaced modes and anything above 1920x1080 are
   not offered. No HiDPI/Retina scaled modes.
 - The extra display only exists while a user is logged in; it does not appear on the login screen.
 - **HDMI audio (new, tested on one TV).** The adapter contains a separate USB audio chip that shows up on the Mac as an
@@ -232,7 +252,7 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 ## Planned
 
 - More software tests that need no adapter (#63): the compression round trip, log rotation and the stall counters. Marked **good first issue**.
-- DDC/CI input switching (#2): blocked, no way found yet through this adapter. Marked **help wanted**.
+- Remove the saved refresh-rate setting once the monitor's EDID decides every case (#69).
 
 To help, read [CONTRIBUTING.md](CONTRIBUTING.md) first: it covers how to propose a change, what to test and on which link, the licence rules, and how to report an issue.
 
