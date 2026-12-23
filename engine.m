@@ -150,7 +150,8 @@ static void hide_drive(void) {
 }
 
 // ---------------- EDID: the monitor's identity block, read through the adapter ----------------
-static struct { int valid; char name[16]; unsigned vendor, product, serial, mm_w, mm_h, pref_w, pref_h; double prim[8]; } edid;
+static struct { int valid; char name[16]; unsigned vendor, product, serial, mm_w, mm_h, pref_w, pref_h; double prim[8];
+               unsigned vmin, vmax, hmin_khz, hmax_khz, clk_max_mhz; } edid;   // the last five: the monitor range limits (0: none given)
 static int ddc_dword(unsigned off, uint32_t *out) {
     fl_wr(R_I2C_SC, SC_DETECT_BITS | 0x50 | (1u << 7) | (off << 8));
     uint32_t st = 0;
@@ -160,6 +161,19 @@ static int ddc_dword(unsigned off, uint32_t *out) {
     return 0;
 }
 static uint8_t edid_raw[256];
+// The monitor range limits descriptor (tag 0xFD) in the base block: the refresh and line rates the monitor accepts.
+static void parse_range_limits(void) {
+    edid.vmin = edid.vmax = edid.hmin_khz = edid.hmax_khz = edid.clk_max_mhz = 0;
+    for (int o = 54; o < 126; o += 18) {
+        const uint8_t *d = edid_raw + o;
+        if (d[0] || d[1] || d[2] || d[3] != 0xfd) continue;
+        unsigned vo = d[4] & 3, ho = (d[4] >> 2) & 3;           // 2: maximum + 255, 3: minimum and maximum + 255
+        edid.vmin = d[5] + (vo == 3 ? 255 : 0); edid.vmax = d[6] + (vo >= 2 ? 255 : 0);
+        edid.hmin_khz = d[7] + (ho == 3 ? 255 : 0); edid.hmax_khz = d[8] + (ho >= 2 ? 255 : 0);
+        edid.clk_max_mhz = d[9] == 0xff ? 0 : d[9] * 10;       // 0xff: not given
+        return;
+    }
+}
 static void read_edid(void) {
     memset(&edid, 0, sizeof edid);
     memset(edid_raw, 0, sizeof edid_raw);
@@ -179,6 +193,7 @@ static void read_edid(void) {
         if (x < 256 || (xs & 255)) memset(b + 128, 0, 128); else n = 256;
     }
     memcpy(edid_raw, b, sizeof edid_raw);
+    parse_range_limits();
     edid.vendor = (b[8] << 8) | b[9]; edid.product = b[10] | b[11] << 8;
     edid.serial = b[12] | b[13] << 8 | b[14] << 16 | (unsigned)b[15] << 24;
     edid.mm_w = b[21] * 10; edid.mm_h = b[22] * 10;
@@ -441,6 +456,25 @@ static int last_resort_mode(struct mode *out) {
     *out = avail[best];
     return 1;
 }
+
+// Does the monitor take 1080p at this refresh rate (the weak-link fallback uses 50, 40 and 30 Hz)? 1: yes, 0: no,
+// -1: not known (no EDID). Yes if its mode list has it, or its range limits cover the built-in timing for that rate.
+static int monitor_takes(unsigned hz) {
+    if (!edid.valid) return -1;
+    for (int i = 0; i < navail; i++) if (avail[i].hd == 1920 && avail[i].vd == 1080 && mode_hz(&avail[i]) == hz) return 1;
+    if (!edid.vmax) return 0;
+    char name[16]; snprintf(name, sizeof name, "1080p%u", hz);
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) {
+        const struct mode *m = &modes[i];
+        if (strcmp(m->name, name)) continue;
+        unsigned khz = (m->clock_khz + m->ht / 2) / m->ht;     // line rate
+        return hz >= edid.vmin && hz <= edid.vmax && khz >= edid.hmin_khz && khz <= edid.hmax_khz
+               && (!edid.clk_max_mhz || m->clock_khz <= edid.clk_max_mhz * 1000);
+    }
+    return 0;
+}
+// A fallback refresh rate may be used if the monitor takes it. Without an EDID, the saved setting decides.
+static int rate_allowed(unsigned hz, int setting) { int t = monitor_takes(hz); return t < 0 ? setting : t; }
 
 static void set_pll(const struct pll *p) {
     if (verbose) printf("  PLL prescaler=%u multiplier=%u divisor=%u function=%u\n", p->pre, p->mul, p->div, p->fn);
@@ -1261,11 +1295,15 @@ static int pick_output(double rate) {
         static const int ladder[] = { OUT_C60, OUT_C50, OUT_C40, OUT_C30, OUT_720 };
         int at = -1;
         for (int i = 0; i < 5; i++) if (ladder[i] == cur_out) at = i;
-        for (int i = at + 1; i < 5; i++) if (out_ok[ladder[i]]) return ladder[i];
+        for (int i = at + 1; i < 5; i++) if (out_ok[ladder[i]] && rate_allowed(outs[ladder[i]].hz, 1)) return ladder[i];
         return -1;
     }
     int want[4], n = 0;
-    if (weak_give_up == FL_GIVE_UP_SPEED) { if (weak_50) want[n++] = OUT_50; if (weak_40) want[n++] = OUT_40; want[n++] = OUT_30; }
+    if (weak_give_up == FL_GIVE_UP_SPEED) {
+        if (rate_allowed(50, weak_50)) want[n++] = OUT_50;
+        if (rate_allowed(40, weak_40)) want[n++] = OUT_40;
+        if (rate_allowed(30, 1)) want[n++] = OUT_30;
+    }
     else if (weak_give_up == FL_GIVE_UP_COLOR) want[n++] = OUT_16;
     want[n++] = OUT_720;                                    // the safety net: needs the least of all
     int smallest = -1;
@@ -1447,6 +1485,12 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         mode_quiet = 1; out_ok[o] = have && !mode_calc(&out_mode[o], &out_pll[o]); mode_quiet = 0;
     }
     if (!out_ok[OUT_720]) fb_possible = 0;
+    if (fb_possible) {
+        static const unsigned fb_hz[] = { 50, 40, 30 };
+        printf("fallback refresh rates:");
+        for (int i = 0; i < 3; i++) { int t = monitor_takes(fb_hz[i]); printf(" %u Hz %s;", fb_hz[i], t < 0 ? (fb_hz[i] == 30 || (fb_hz[i] == 50 ? weak_50 : weak_40) ? "allowed (no EDID)" : "off (no EDID)") : t ? "monitor takes it" : "monitor does not list it"); }
+        printf("\n");
+    }
     for (int k = SET_720; fb_possible && k < NSET; k++) {
         if (k == SET_16 && weak_give_up != FL_GIVE_UP_COLOR) continue;
         int o = k == SET_720 ? OUT_720 : OUT_16;
