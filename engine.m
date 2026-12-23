@@ -784,6 +784,7 @@ static void *fast_watchdog(void *arg) {        // restart as soon as no frame ha
             restart_stream();
             t_last_done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);      // give the restart its own full window
             fw_armed_at = frames_done + 30;                              // and half a second of good frames before it may fire again
+            weak_from = t_last_done + WEAK_WARMUP_NS; weak_gaps = 0;     // the late frames that follow a restart are not a weak link
         }
         pthread_mutex_unlock(&wd_mu);
     }
