@@ -55,6 +55,8 @@ int fl_usb2(void);
 // 1 if the monitor's EDID was read at the last start: the fallback refresh rates then come from the monitor, not from a setting.
 int fl_monitor_lists_rates(void);
 void fl_set_weak(int give_up, int allow_40, int allow_50);
+// 1 = act as if the monitor gave no EDID (built-in modes, the saved refresh-rate setting). For monitors with a wrong EDID. Takes effect at the next fl_start().
+void fl_set_ignore_edid(int on);
 // NULL while sending what was asked for; otherwise what is being sent because the link is too slow. The engine only
 // steps down; the next fl_start() checks the link again.
 const char *fl_weak_link(void);

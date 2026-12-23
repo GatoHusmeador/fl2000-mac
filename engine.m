@@ -604,6 +604,8 @@ static volatile uint64_t weak_from;                         // late frames count
 static volatile uint64_t weak_gap_at[WEAK_FIRST_GAPS]; static volatile unsigned long weak_gaps;   // the latest late frames
 static void load_set(int n);                                 // defined further down
 static void set_level(int n);
+static int ignore_edid;
+void fl_set_ignore_edid(int on) { ignore_edid = on; }
 void fl_set_weak(int give_up, int allow_40, int allow_50) { weak_give_up = give_up; weak_40 = allow_40; weak_50 = allow_50; }
 int fl_usb2(void) { return usb2; }
 int fl_monitor_lists_rates(void) { return edid.valid; }
@@ -1451,8 +1453,13 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (!has_bridge) printf("no IT66121 on this adapter: using the VGA output (no HDMI audio set-up)\n");
     else if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
+    int edid_seen = edid.valid;
+    if (ignore_edid && edid.valid) {                          // troubleshooting: act as if the monitor gave no EDID
+        printf("monitor EDID ignored (ignoreEDID is on): built-in modes, saved refresh-rate setting\n");
+        memset(&edid, 0, sizeof edid); memset(edid_raw, 0, sizeof edid_raw);
+    }
     // Status bit 0 is the chip's "monitor connected". A monitor that answers with its identity counts too, in case the bit lies.
-    if (!edid.valid && !(fl_rd(0x8000) & 1) && !io_err) { snprintf(err, errlen, "no monitor on the adapter's HDMI port"); fl_stop(); return FL_NO_MONITOR; }
+    if (!edid.valid && !edid_seen && !(fl_rd(0x8000) & 1) && !io_err) { snprintf(err, errlen, "no monitor on the adapter's HDMI port"); fl_stop(); return FL_NO_MONITOR; }
     build_modes();
     struct mode m = {0};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, want)) m = modes[i];
