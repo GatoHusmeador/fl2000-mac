@@ -366,11 +366,15 @@ static void add_detailed(const uint8_t *d) {                  // an 18-byte deta
                            digital && (d[17] & 2), digital && (d[17] & 4)});
 }
 
+static int builtin_offered(const struct mode *m) {
+    return strcmp(m->name, "800x600") && strcmp(m->name, "1080p30") && strcmp(m->name, "1080p40") && strcmp(m->name, "1080p50");
+}
 static void build_modes(void) {
     navail = 0;
-    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
-        if (strcmp(modes[i].name, "800x600") && strcmp(modes[i].name, "1080p30") && strcmp(modes[i].name, "1080p40") && strcmp(modes[i].name, "1080p50")) add_mode(modes[i]);
-    if (!edid.valid) return;
+    if (!edid.valid) {                                        // no EDID: the built-in modes
+        for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (builtin_offered(&modes[i])) add_mode(modes[i]);
+        return;
+    }
     const uint8_t *b = edid_raw;
     for (int o = 54; o < 126; o += 18) add_detailed(b + o);
     if (b[128] == 0x02 && b[130] >= 4 && b[130] <= 127) {     // CEA extension
@@ -394,6 +398,16 @@ static void build_modes(void) {
     if (b[36] & 0x08) add_by_size(1024, 768, 60);
     if (b[36] & 0x02) add_by_size(1024, 768, 75);
     if (b[36] & 0x01) add_by_size(1280, 1024, 75);
+    // The list is what the monitor lists. A built-in timing replaces the matching EDID mode (same size and rate), so names
+    // such as "1080p" and saved choices stay the same. 720p60 is always kept: the weak-link ladder ends there.
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) {
+        const struct mode *m = &modes[i];
+        if (!builtin_offered(m)) continue;
+        int j = 0;
+        while (j < navail && !(avail[j].hd == m->hd && avail[j].vd == m->vd && mode_hz(&avail[j]) == mode_hz(m))) j++;
+        if (j < navail) avail[j] = *m;
+        else if (!strcmp(m->name, "720p")) add_mode(*m);
+    }
 }
 
 static void set_pll(const struct pll *p) {

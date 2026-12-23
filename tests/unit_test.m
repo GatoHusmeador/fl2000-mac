@@ -40,7 +40,10 @@ static void make_edid(void) {
 
 static void test_modes(void) {
     usb2 = 0; make_edid(); build_modes();
-    CHECK(has_mode("720p")); CHECK(has_mode("1080p")); CHECK(has_mode("480p"));
+    CHECK(has_mode("1080p"));                                   // the EDID's 1080p60 keeps the built-in name
+    CHECK(has_mode("720p"));                                    // not listed by this EDID, kept as the last step of the weak-link ladder
+    CHECK(!has_mode("480p"));                                   // built-in modes the EDID does not list are not offered
+    CHECK(!has_mode("1600x900") && !has_mode("1344x1008"));
     CHECK(has_mode("1024x768"));                                // from the established-timing bit
     CHECK(has_mode("1920x1080@50"));                            // from the video data block
     int n = navail;
@@ -49,7 +52,7 @@ static void test_modes(void) {
     CHECK(!has_mode("1080p30") && !has_mode("1080p40") && !has_mode("1080p50"));   // fallback-only modes are never offered
 
     edid.valid = 0; build_modes();                              // no EDID: only the built-in modes
-    CHECK(has_mode("1080p") && !has_mode("1024x768"));
+    CHECK(has_mode("1080p") && has_mode("720p") && has_mode("480p") && !has_mode("1024x768"));
 
     usb2 = 1; make_edid(); build_modes();                       // USB 2.0 carries 720p60 at most
     for (int i = 0; i < navail; i++) CHECK(avail[i].hd * avail[i].vd <= 1280 * 720 && mode_hz(&avail[i]) <= 60);
