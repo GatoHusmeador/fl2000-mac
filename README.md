@@ -196,8 +196,10 @@ but did not remove it: on Windows it is mostly stable, not perfect.
   changes; lock and unlock; Mac sleep and wake (longest about 90 minutes); displays off for 10 minutes with the Mac awake;
   Night Shift; the forced weak-link steps on all three settings; and a USB drive plugged in three times, where 0.4.10 then
   dropped to 50 Hz and 0.4.11 did not. Not run: USB 2.0, a monitor with no or a wrong EDID, the first start after a real
-  reboot (#70), and an adapter without the IT66121 on this Mac. The 24-hour soak was started on this build and is not
-  reported here.
+  reboot (#70), and an adapter without the IT66121 on this Mac. In a 24-hour soak (about 7.5
+  hours streaming, the rest mostly asleep) the app did not crash or fail a start; there were three brief stalls, and one
+  plug-in left the screen blank for about 45 seconds before recovering
+  ([#90](https://github.com/GatoHusmeador/fl2000-mac/issues/90)). A further stall came from a deliberate resolution change.
 - Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. The extra display appears only after you
   unlock.
 
