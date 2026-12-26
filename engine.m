@@ -549,6 +549,7 @@ static volatile int running = 0, paused = 0, dev_gone = 0, cap_dead = 0;
 static volatile unsigned long frames_done = 0, stream_errors = 0, captured = 0;
 static volatile int inflight = 0;
 static int stall_events = 0;
+static volatile unsigned long stall_counted;    // frames_done + 1 when the fast watchdog last counted a stall, 0 = not yet
 static volatile uint64_t t_last_done = 0, fw_restart_at = 0, fw_last_good = 0;
 
 #define MAXCH 16
@@ -795,6 +796,7 @@ static void *fast_watchdog(void *arg) {        // restart as soon as no frame ha
         if (pthread_mutex_trylock(&wd_mu)) continue;
         if (t_last_done == last && !paused && running) {
             stall_events++; fw_last_good = last; fw_restart_at = now;
+            stall_counted = frames_done + 1;                             // fl_tick() does not count this one again
             printf("  !! USB stall #%d; fast watchdog restarting after %.0f ms without a frame\n", stall_events, (now - last) / 1e6); fflush(stdout);
             fl_upd(R_PXCLK, 1u << 12, 1u << 12);
             restart_stream();
@@ -1184,9 +1186,9 @@ static void emit_frame(CVPixelBufferRef pb) {
 #define DEAD_START_TICKS 20
 #define DEAD_START_TRIES 2
 static unsigned long tk_last;
-static int stall_counted, tk_stalled, tk_attempts;
+static int tk_stalled, tk_attempts;
 static int dead_starts;                  // streams in a row that were given up without one frame (kept across starts)
-static void tick_reset(void) { tk_last = 0; stall_counted = tk_stalled = tk_attempts = 0; }
+static void tick_reset(void) { tk_last = 0; stall_counted = 0; tk_stalled = tk_attempts = 0; }
 static int stuck_limit(unsigned long done, int tries) { return !done && tries < DEAD_START_TRIES ? DEAD_START_TICKS : STUCK_TICKS; }
 
 // ---------------- session state ----------------
@@ -1912,8 +1914,8 @@ int fl_tick(void) {
     }
     tk_stalled++;
     if (tk_stalled >= 2 && (tk_stalled - 2) % 4 == 0 && tk_attempts < 8) {
-        if (!tk_attempts && !stall_counted) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); }
-        stall_counted = 0;
+        // counted by the fast watchdog and no frame since: the same stall
+        if (!tk_attempts && stall_counted != frames_done + 1) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); }
         tk_attempts++;
         io_err = 0;
         fl_upd(R_PXCLK, 1u << 12, 1u << 12);     // clear the line-buffer flags

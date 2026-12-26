@@ -247,10 +247,28 @@ static void test_dead_start(void) {
     running = 0; compressed = 1;
 }
 
+// A stall the fast watchdog has counted is not counted again by fl_tick(); one after more frames is.
+static void test_stall_count(void) {
+    running = 1; paused = 0; nslots = 0; compressed = 0; drive_checked = 1; dev_gone = 0; cap_dead = 0;
+    tick_reset(); stall_events = 0; frames_done = 100; fw_armed_at = 0; fastwd_ms = 60; inflight = 1;
+    t_last_done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - 1000000000ull;
+    pthread_t wd; pthread_create(&wd, NULL, fast_watchdog, NULL);
+    for (int i = 0; i < 300 && !stall_events; i++) usleep(10000);
+    running = 0; pthread_join(wd, NULL); running = 1; inflight = 0;
+    CHECK(stall_events == 1);
+    for (int i = 0; i < 8; i++) fl_tick();                      // it does not recover
+    CHECK(tk_attempts > 0 && stall_events == 1);
+    frames_done = 200; fl_tick();                               // it does, then stalls again
+    for (int i = 0; i < 3; i++) fl_tick();
+    CHECK(stall_events == 2);
+    running = 0; compressed = 1; fw_restart_at = 0;
+}
+
 int main(void) {
     @autoreleasepool {
         test_versions(); test_modes(); test_weak_link(); test_edid_fallback();
         test_stuck_transfers(); test_stalled_is_not_slow(); test_dead_start();
+        test_stall_count();
     }
     printf("%d checks, %d failed\n", ran, failed);
     return failed != 0;
