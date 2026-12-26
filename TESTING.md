@@ -112,6 +112,7 @@ Covered today:
 - Version comparison used by the updater (`app/version.h`).
 - Mode selection from a made-up EDID, no duplicates, fallback-only modes hidden, the USB 2.0 limit.
 - The weak-link step order for each "When the connection is weak" choice.
+- Stalled streams, with the USB calls faked: transfers still in flight are not sent again, a stall is not read as a weak link, and when a full restart is asked for.
 
 Still to add (each is a good first contribution; use made-up data, never a captured EDID that carries a serial number):
 - Compression round trip: encode a made-up picture and decode it with a reference decoder (`make gpu-test` covers the GPU side today and needs a GPU).

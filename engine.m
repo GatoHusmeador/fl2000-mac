@@ -552,7 +552,7 @@ static int stall_events = 0;
 static volatile uint64_t t_last_done = 0, fw_restart_at = 0, fw_last_good = 0;
 
 #define MAXCH 16
-struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; volatile uint64_t t_sub; int fresh; };
+struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked, busy; volatile uint64_t t_sub; int fresh; };   // busy: transfers in flight
 static int nch = 1;                                       // frame chunks per transfer (1 = whole frame in one transfer)
 void fl_set_chunks(int n) { nch = n < 1 ? 1 : n > MAXCH ? MAXCH : n; }
 static struct slot slots[SLOTS];
@@ -576,6 +576,8 @@ static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mu
 #define WEAK_RUN_FRACTION 0.917                             // later steps: below this, two seconds running
 #define WEAK_WARMUP_NS 3000000000ull                        // not judged this long after the capture starts or a switch
 #define WEAK_HEADROOM 1.05                                  // a fallback is chosen only if the measured rate exceeds its need by this
+#define WEAK_STALL_NS 500000000ull                          // no frame for this long: the stream is stalled, not slow
+static int stream_stalled(uint64_t now, uint64_t last_done) { return !last_done || (now > last_done && now - last_done > WEAK_STALL_NS); }
 enum { OUT_FULL, OUT_720, OUT_30, OUT_40, OUT_50, OUT_16, OUT_C60, OUT_C50, OUT_C40, OUT_C30, NOUT };
 enum { SET_FULL, SET_720, SET_16, NSET };                   // one set of frame buffers per frame size
 static const struct out { const char *mode; int set; unsigned bytes_per_pixel, hz; const char *label; int packed; } outs[NOUT] = {   // packed: compressed 24-bit
@@ -600,7 +602,7 @@ static uint8_t *set_bufs[NSET][NBUF];   // the sets not in use
 static int cur_set = SET_FULL;
 static dispatch_queue_t capq;                               // the capture queue; also used to change buffers safely
 static CVPixelBufferRef last_pb;                            // the latest captured picture, used only on the capture queue
-static uint64_t chk_at; static unsigned long chk_frames; static int chk_slow, chk_stalls;
+static uint64_t chk_at; static unsigned long chk_frames, chk_errors; static int chk_slow, chk_stalls;
 static volatile uint64_t weak_from;                         // late frames count from here on
 static volatile uint64_t weak_gap_at[WEAK_FIRST_GAPS]; static volatile unsigned long weak_gaps;   // the latest late frames
 static void load_set(int n);                                 // defined further down
@@ -677,20 +679,29 @@ static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void frame_done(struct slot *sl, int result);
 static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void submit_pair(struct slot *sl) {
+    // A slot whose transfers are still in flight is never refilled or resubmitted, whoever asks.
+    if (!__sync_bool_compare_and_swap(&sl->busy, 0, 1)) return;
     sl->buf = acquire_latest();
     sl->fresh = !buf_sent[sl->buf]; buf_sent[sl->buf] = 1;
     sl->t_sub = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     unsigned len = buflen[sl->buf], off = 0, per = nch > 1 ? (((len / nch) + 1023) & ~1023u) : len;
-    int r = 0;
+    int r = 0, sent = 0;
     for (int k = 0; k < nch && off < len && !r; k++) {
         unsigned cl = (k == nch - 1 || off + per >= len) ? len - off : per;
         libusb_fill_bulk_transfer(sl->frame[k], h, EP_OUT, bufs[sl->buf] + off, cl, frame_cb, sl, 10000);
         r = libusb_submit_transfer(sl->frame[k]);
+        if (!r) sent++;
         off += cl;
     }
-    if (r) { if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1; stream_errors++; release_buf(sl->buf); return; }
-    r = libusb_submit_transfer(sl->zlp);
-    if (r) { if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1; stream_errors++; release_buf(sl->buf); return; }
+    if (!r) r = libusb_submit_transfer(sl->zlp);
+    if (r) {
+        if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1;
+        stream_errors++;
+        if (!sent) { release_buf(sl->buf); __sync_lock_release(&sl->busy); }
+        // Part of the frame is queued and nothing will report when it is done: the slot and its buffer stay taken until the next start.
+        else for (int k = 0; k < sent; k++) libusb_cancel_transfer(sl->frame[k]);
+        return;
+    }
     __sync_fetch_and_add(&inflight, 1);
 }
 static void LIBUSB_CALL frame_cb(struct libusb_transfer *t) { note_status(t->status); }
@@ -719,6 +730,7 @@ static void frame_done(struct slot *sl, int result) {
         prev = now;
     }
     release_buf(sl->buf);
+    __sync_lock_release(&sl->busy);                                 // before inflight, so a drained stream has no busy slot
     __sync_fetch_and_sub(&inflight, 1);
     if (running && !paused && !dev_gone && result == XF_OK) {
         if ((int)(sl - slots) < active_slots) {
@@ -794,6 +806,14 @@ static void *fast_watchdog(void *arg) {        // restart as soon as no frame ha
     }
     return NULL;
 }
+// Fill the queue again. A slot that did not finish in time is left alone and marked as parked; adapt_buffering()
+// wakes it once its transfers have come back.
+static void refill_slots(void) {
+    for (int i = 0; i < nslots; i++) {
+        if (i >= active_slots) slots[i].parked = 1;
+        else if (!(slots[i].parked = slots[i].busy)) submit_pair(&slots[i]);
+    }
+}
 static void restart_stream(void) {
     paused = 1;
     for (int i = 0; i < nslots; i++) { for (int k = 0; k < MAXCH; k++) libusb_cancel_transfer(slots[i].frame[k]); libusb_cancel_transfer(slots[i].zlp); }
@@ -809,7 +829,7 @@ static void restart_stream(void) {
     printf("\n"); fflush(stdout);
     libusb_clear_halt(h, EP_OUT);
     paused = 0;
-    for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
+    refill_slots();
 }
 
 // ---------------- BGRA (macOS) -> wire format: drop alpha, then swap the two dwords of every 8-byte word
@@ -1156,6 +1176,19 @@ static void emit_frame(CVPixelBufferRef pb) {
 // ---------------- test mode: replay made-up desktop pictures, no virtual display or capture ----------------
 #define REPLAY_N 90
 
+// ---------------- stall watchdog state (fl_tick) ----------------
+#define STUCK_TICKS 80              // 250 ms ticks without a frame before a full restart is asked for: 20 s
+// A stream that has not completed one frame since it started is restarted after 5 s: by then fl_start() has been
+// sending for some seconds and several stream restarts have failed, and a frame takes well under a second on any link.
+// Only twice in a row; after that the 20 s apply, so that an adapter that is just slow to start is not restarted for ever.
+#define DEAD_START_TICKS 20
+#define DEAD_START_TRIES 2
+static unsigned long tk_last;
+static int stall_counted, tk_stalled, tk_attempts;
+static int dead_starts;                  // streams in a row that were given up without one frame (kept across starts)
+static void tick_reset(void) { tk_last = 0; stall_counted = tk_stalled = tk_attempts = 0; }
+static int stuck_limit(unsigned long done, int tries) { return !done && tries < DEAD_START_TRIES ? DEAD_START_TICKS : STUCK_TICKS; }
+
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
 static SCStreamConfiguration *scfg;
@@ -1280,9 +1313,9 @@ static int pause_stream(void) {
     for (int i = 0; i < 1000 && inflight > 0; i++) usleep(1000);
     return inflight <= 0;
 }
-static void resume_stream(void) {
+static void resume_stream(void) {      // safe after a failed pause_stream() too: slots still in flight are skipped
     paused = 0;
-    for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
+    refill_slots();
 }
 static void load_set(int n) {
     if (n == cur_set) return;
@@ -1370,9 +1403,10 @@ static void fall_back(int o) {
 }
 static void check_link(void) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!fb_possible || now < weak_from) { chk_at = 0; return; }
+    if (!fb_possible || now < weak_from || dev_gone || stream_stalled(now, t_last_done)) { chk_at = 0; chk_slow = 0; return; }
     int first = cur_out == OUT_FULL;
-    if (chk_at && stall_events != chk_stalls) chk_at = 0;          // a stall restart is not a slow link: start over
+    // a stall restart or a failed transfer (an unplug) is not a slow link: start over
+    if (chk_at && (stall_events != chk_stalls || stream_errors != chk_errors)) { chk_at = 0; chk_slow = 0; }
     if (chk_at) {
         // weak_gaps % WEAK_FIRST_GAPS is the oldest of the latest few
         uint64_t oldest = weak_gap_at[weak_gaps % WEAK_FIRST_GAPS];
@@ -1388,7 +1422,7 @@ static void check_link(void) {
             chk_slow = 0;
         }
     }
-    chk_at = now; chk_frames = frames_done; chk_stalls = stall_events;
+    chk_at = now; chk_frames = frames_done; chk_stalls = stall_events; chk_errors = stream_errors;
 }
 
 // The black frames sent until the first capture, for a USB 2 link. A plain black frame compresses to a few bytes, and
@@ -1415,6 +1449,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
     io_err = 0; dev_gone = 0; cap_dead = 0; running = 0; paused = 0; inflight = 0;
     frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0; tint_poll = 0;
+    tick_reset();
     memset(users, 0, sizeof users); memset(buf_t, 0, sizeof buf_t); memset(buf_sent, 0, sizeof buf_sent);
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
@@ -1533,6 +1568,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     for (int i = 0; i < nslots; i++) {
         for (int k = 0; k < MAXCH; k++) slots[i].frame[k] = libusb_alloc_transfer(0);
         slots[i].zlp = libusb_alloc_transfer(0);
+        slots[i].busy = 0;
         libusb_fill_bulk_transfer(slots[i].zlp, h, EP_OUT, (unsigned char *)"", 0, zlp_cb, &slots[i], 10000);
     }
     st_slots = 1;
@@ -1552,9 +1588,11 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     if (fb_possible) {                              // before the monitor is switched on, so a fallback here is not seen
         unsigned long f0 = frames_done; uint64_t p0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         usleep(1000000);
-        double fps = (frames_done - f0) * 1e9 / (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - p0);
-        printf("link check: %.0f frames a second at 1080p\n", fps);
-        int o = fps < WEAK_START_FPS ? pick_output(fps * frame_bytes) : -1;
+        uint64_t p1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        double fps = (frames_done - f0) * 1e9 / (p1 - p0);
+        int stuck = stream_stalled(p1, t_last_done);
+        printf("link check: %.0f frames a second at 1080p%s\n", fps, stuck ? " (the stream is stalled: not a measure of the link)" : "");
+        int o = !stuck && fps < WEAK_START_FPS ? pick_output(fps * frame_bytes) : -1;
         if (o >= 0 && pause_stream()) {
             use_output(o);
             prog_timing(out_mode[o], out_pll[o]);
@@ -1692,11 +1730,6 @@ retry_virtual_display:;
 }
 
 // ---------------- watchdog ----------------
-static unsigned long tk_last = 0;
-static int stall_counted = 0;
-static int tk_stalled = 0, tk_attempts = 0;
-
-
 // Night Shift is not applied through the gamma tables, so ask CoreBrightness. Returns per-channel gains (1 = no tint).
 typedef struct { int hour, minute; } NSTime;
 typedef struct { char active, enabled, sunSchedulePermitted; int mode; NSTime from, to; unsigned long long disableFlags; char available; } NSStatus;
@@ -1840,7 +1873,7 @@ static void adapt_buffering(void) {
         adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %u frames\n", frames_for_level(buf_level)); fflush(stdout);
     }
     for (int i = 0; i < active_slots; i++)                          // wake any spare slot that is now needed
-        if (slots[i].parked && running && !paused) { slots[i].parked = 0; submit_pair(&slots[i]); }
+        if (slots[i].parked && !slots[i].busy && running && !paused) { slots[i].parked = 0; submit_pair(&slots[i]); }
 }
 
 int fl_tick(void) {
@@ -1871,6 +1904,7 @@ int fl_tick(void) {
         else if (mon_seen) { printf("monitor unplugged from the adapter\n"); fflush(stdout); return -4; }
     }
     if (!drive_checked && frames_done > 180) hide_drive();      // about three seconds of picture
+    if (frames_done) dead_starts = 0;
     if (frames_done != tk_last) {
         if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
         tk_last = frames_done; tk_stalled = 0; tk_attempts = 0;
@@ -1887,7 +1921,10 @@ int fl_tick(void) {
         pthread_mutex_lock(&wd_mu); restart_stream(); pthread_mutex_unlock(&wd_mu);
         fflush(stdout);
     }
-    if (tk_stalled > 80) return -2;               // 20 s without a frame: ask for a full restart
+    if (tk_stalled > stuck_limit(frames_done, dead_starts)) {     // ask for a full restart
+        if (!frames_done) { dead_starts++; printf("  no frame since the stream started\n"); fflush(stdout); }
+        return -2;
+    }
     return 0;
 }
 
