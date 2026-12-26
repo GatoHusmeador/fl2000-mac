@@ -3,6 +3,7 @@
 // follows sleep/wake, and keeps its settings in user defaults.
 #import <AppKit/AppKit.h>
 #import "version.h"
+#import "logtrim.h"
 #import <ServiceManagement/ServiceManagement.h>
 #include "../engine.h"
 
@@ -44,8 +45,7 @@ static NSArray *kModes, *kColorTitles;
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     // log to a file in ~/Library/Logs (trim when large)
     NSString *log = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/FL2000Display.log"];
-    NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:log error:nil];
-    if ([attr fileSize] > 1000000) [NSFileManager.defaultManager removeItemAtPath:log error:nil];
+    fl_trim_log(log);
     {   // everything the engine prints goes through a pipe so each line gets a time of day
         FILE *lf = fopen(log.fileSystemRepresentation, "a"); int fds[2];
         if (lf && !pipe(fds)) {

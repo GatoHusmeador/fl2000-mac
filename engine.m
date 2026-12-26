@@ -601,6 +601,7 @@ struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long
 static struct late_rec late_ring[32];
 static volatile unsigned long late_n; static unsigned long late_printed, late_last_cap, late_bus, late_host;
 static uint64_t summary_at; static unsigned long summary_real, summary_rep;   // the 5-minute summary: when it was last printed, and the counts then
+static void reset_late_counts(void) { late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0; summary_at = 0; summary_real = summary_rep = 0; }
 static unsigned long adapt_seen; static uint64_t adapt_calm;
 static volatile uint64_t settle_until;                     // late frames during start-up warm-up do not count
 // Color tint: f.lux, Night Shift and friends set a gamma table on the display. The capture is taken
@@ -1853,7 +1854,7 @@ retry_virtual_display:;
     st_stream = 1;
     settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 8000000000ull;
     weak_from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + WEAK_WARMUP_NS;
-    adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0; summary_at = 0; summary_real = summary_rep = 0;
+    adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); reset_late_counts();
     fw_armed_at = frames_done;                       // set-up is done: a stream that is already stuck restarts at once
     printf("virtual display %u is live\n", vid); fflush(stdout);
     diag_step("set-up complete");

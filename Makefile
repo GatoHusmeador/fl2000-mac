@@ -14,7 +14,7 @@ usbdisplay: cli.m engine.o
 	clang -fobjc-arc -O2 -Wall $(INC) cli.m engine.o $(LIBS) $(FW) -o $@
 
 # Menu-bar app: libusb is copied into the bundle so it runs without Homebrew.
-$(APP): app/main.m app/Info.plist app/icons/AppIcon.icns $(wildcard app/icons/menu-*.png) engine.o engine.h
+$(APP): app/main.m app/logtrim.h app/Info.plist app/icons/AppIcon.icns $(wildcard app/icons/menu-*.png) engine.o engine.h
 	rm -rf $(APP) && mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Frameworks $(APP)/Contents/Resources
 	clang -fobjc-arc -O2 -Wall $(INC) app/main.m engine.o $(LIBS) $(FW) -framework AppKit -framework ServiceManagement -o $(APP)/Contents/MacOS/FL2000Display
 	cp app/Info.plist $(APP)/Contents/Info.plist
@@ -63,10 +63,11 @@ clean:
 
 # Quick gate before a release (see TESTING.md): builds with warnings as errors,
 # and refuses test switches in the release code.
-tests/unit_test: tests/unit_test.m engine.m app/version.h
+tests/unit_test: tests/unit_test.m engine.m app/version.h app/logtrim.h
 	clang -fobjc-arc -O2 -w $(INC) tests/unit_test.m $(LIBS) $(FW) -o $@
 
-# No adapter, no GPU: version comparison, modes from an EDID, the order of the weak-link steps.
+# No adapter, no GPU: version comparison, modes from an EDID, the order of the weak-link steps, the compressed
+# stream, log trimming and the stall counters.
 unit-test: tests/unit_test
 	tests/unit_test
 

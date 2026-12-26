@@ -1,19 +1,26 @@
 // Checks that need no adapter and no GPU: the update check's version comparison, the modes offered from a monitor's
-// EDID (made-up bytes), the USB 2.0 mode limit, the order of the fallback steps on a weak link, and the handling of
-// stalled streams.
+// EDID (made-up bytes), the USB 2.0 mode limit, the order of the fallback steps on a weak link, the handling of
+// stalled streams, the compressed stream (written by the engine, read back by a small decoder), log trimming and
+// the stall counters.
 // Run with `make unit-test` (also part of `make check`).
 // The USB calls the stream code makes are replaced by fakes, so no device is ever touched.
 #include <libusb.h>
+#include <string.h>
 static int fake_submit(struct libusb_transfer *t);
+static int fake_control(libusb_device_handle *d, uint8_t type, uint8_t req, uint16_t val, uint16_t reg, unsigned char *b, uint16_t len, unsigned ms) {
+    if (type & 0x80) memset(b, 0, len);
+    return len;
+}
 #define libusb_submit_transfer(t) fake_submit(t)
 #define libusb_cancel_transfer(t) ((void)(t), 0)
 #define libusb_clear_halt(h, ep) ((void)(h), 0)
-#define libusb_control_transfer(h, type, req, v, i, data, len, ms) (len)
+#define libusb_control_transfer fake_control
 #include "../engine.m"
 #include "../app/version.h"
+#include "../app/logtrim.h"
 
 static int failed, ran;
-#define CHECK(cond) do { ran++; if (!(cond)) { failed++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+#define CHECK(cond) do { ran++; if (!(cond)) { failed++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 
 static struct libusb_transfer *sent_log[64];
 static int nsent, fail_zlp;
@@ -275,9 +282,221 @@ static void test_stall_count(void) {
     running = 0; compressed = 1; fw_restart_at = 0;
 }
 
+// ---- compressed stream ----
+// The reference decoder: undo the swap of the two dwords in every 8 bytes, then read 2-byte units (15-bit color) or
+// 3-byte units (24-bit) until the picture is full. A unit with the top bit set is one pixel; otherwise it repeats the
+// pixel before it that many more times.
+struct decoded { unsigned pixels, used; int ends_literal, overrun, padded; };
+static struct decoded decode(const uint8_t *s, unsigned len, int unit, uint32_t *px, unsigned want) {
+    struct decoded d = {0};
+    if (len % 8) return d;
+    uint8_t *t = malloc(len);
+    for (unsigned i = 0; i < len; i += 8) { memcpy(t + i, s + i + 4, 4); memcpy(t + i + 4, s + i, 4); }
+    uint32_t prev = 0, top = 1u << (unit * 8 - 1);
+    while (d.used + unit <= len && d.pixels < want) {
+        uint32_t u = t[d.used] | t[d.used + 1] << 8 | (unit == 3 ? (uint32_t)t[d.used + 2] << 16 : 0);
+        d.used += unit;
+        d.ends_literal = (u & top) != 0;
+        if (u & top) { prev = u & (top - 1); px[d.pixels++] = prev; continue; }
+        unsigned c = u;
+        if (!d.pixels) d.overrun = 1;                       // a repeat count with no pixel before it
+        while (c && d.pixels < want) { px[d.pixels++] = prev; c--; }
+        if (c) d.overrun = 1;                               // more pixels than the picture holds
+    }
+    // after the picture: only the filler up to the next multiple of 8 bytes, every byte 0x80
+    d.padded = len == ((d.used + 7) & ~7u);
+    for (unsigned i = d.used; i < len; i++) if (t[i] != 0x80) d.padded = 0;
+    free(t);
+    return d;
+}
+// What a 24-bit unit holds: blue, green, and red without its lowest bit (bit 23 of the unit marks a literal).
+static uint32_t wire24(uint32_t px) { return (px & 0xffff) | (px >> 17 & 0x7f) << 16; }
+
+// Equal neighbors become runs; the engine's own functions write the units, the ending and the dword swap.
+static unsigned encode_picture(const uint32_t *px, unsigned n, int unit, uint8_t *out) {
+    unsigned m = 0;
+    for (unsigned i = 0, j; i < n; i = j) {
+        for (j = i + 1; j < n && px[j] == px[i]; j++) ;
+        if (unit == 3) m = j == n ? put_run24_end(out, m, px[i], j - i) : put_run24(out, m, px[i], j - i);
+        else m = j == n ? put_run_end((uint16_t *)out, m, px[i], j - i) : put_run((uint16_t *)out, m, px[i], j - i);
+    }
+    return unit == 3 ? finish_stream24(out, m) : finish_stream((uint16_t *)out, m);
+}
+
+static void check_stream(const uint8_t *s, unsigned len, int unit, const uint32_t *want, unsigned n) {
+    uint32_t *got = malloc(n * sizeof *got);
+    struct decoded d = decode(s, len, unit, got, n);
+    CHECK(len % 8 == 0);
+    CHECK(d.pixels == n);
+    unsigned wrong = 0;
+    for (unsigned i = 0; i < d.pixels; i++) if (got[i] != (unit == 3 ? wire24(want[i]) : want[i])) wrong++;
+    CHECK(wrong == 0);
+    CHECK(!d.overrun);
+    CHECK(d.ends_literal);                                     // the chip needs the last unit to be a pixel
+    CHECK(d.padded);
+    free(got);
+}
+
+static void test_stream_round_trip(void) {
+    for (int unit = 2; unit <= 3; unit++) {
+        uint32_t mask = unit == 3 ? 0xfeffff : 0x7fff;          // B | G << 8 | R << 16, or 15-bit
+        // a made-up picture: noise, short runs of 1 to 4, flat bars, and a flat tail longer than one 16-bit count holds
+        unsigned n = 320 * 180, r = 12345;
+        uint32_t *px = malloc(n * sizeof *px);
+        for (unsigned i = 0; i < n; i++) {
+            r = r * 1103515245 + 12345;
+            px[i] = (i < 4000 ? r >> 7 : i < 8000 ? (i / (1 + i / 1000 % 4)) * 2654435761u >> 7 : i < 20000 ? (i / 320) * 40503u : 0x5a3c) & mask;
+        }
+        uint8_t *out = malloc((size_t)n * 3 + 16);
+        check_stream(out, encode_picture(px, n, unit, out), unit, px, n);
+        // every small size, with the last run 1, 2 or 3 long: all the ways a stream can meet the 8-byte boundary
+        for (unsigned len = 1; len <= 40; len++)
+            for (unsigned tail = 1; tail <= 3 && tail <= len; tail++) {
+                uint32_t small[40];
+                for (unsigned i = 0; i < len; i++) small[i] = i < len - tail ? (i * 0x010305u) & mask : mask;
+                check_stream(out, encode_picture(small, len, unit, out), unit, small, len);
+            }
+        free(px); free(out);
+    }
+
+    // a run too long for one repeat count is split (longer than any picture, so only the counts are checked)
+    uint8_t big[64];
+    unsigned len = 0x800005, n24 = put_run24_end(big, 0, 0x123456, len);
+    unsigned len24 = finish_stream24(big, n24);
+    uint32_t *px = malloc(len * sizeof *px);
+    struct decoded d = decode(big, len24, 3, px, len);
+    CHECK(d.pixels == len && !d.overrun && d.ends_literal && d.padded && px[len - 1] == wire24(0x123456));
+    free(px);
+
+    // the black frames a stream starts with, as fl_start() makes them
+    unsigned saved_w = W, saved_h = H; int saved_comp24 = comp24;
+    W = 1920; H = 1080;
+    uint8_t *out = malloc((size_t)W * H * 3 + 16);
+    uint32_t *black = calloc((size_t)W * H, sizeof *black);
+    check_stream(out, finish_stream24(out, put_run24_end(out, 0, 0, W * H)), 3, black, W * H);
+    check_stream(out, finish_stream((uint16_t *)out, put_run_end((uint16_t *)out, 0, 0, W * H)), 2, black, W * H);
+    W = 1280; H = 720;                                          // USB 2: written in short runs, about as big as a real frame
+    for (int c = 0; c <= 1; c++) {
+        comp24 = c;
+        unsigned size = black_stream(out);
+        CHECK(size > USB2_START_BYTES * 9 / 10 && size < USB2_START_BYTES * 11 / 10);
+        check_stream(out, size, c ? 3 : 2, black, W * H);
+    }
+    free(out); free(black);
+    W = saved_w; H = saved_h; comp24 = saved_comp24;
+}
+
+// ---- the app's log ----
+static void write_file(NSString *path, size_t size) {
+    [[NSMutableData dataWithLength:size] writeToFile:path atomically:NO];
+}
+static void test_log_trim(void) {
+    char tmpl[1024];
+    snprintf(tmpl, sizeof tmpl, "%sfl2000-unit.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
+    CHECK(mkdtemp(tmpl) != NULL);
+    NSString *dir = @(tmpl), *log = [dir stringByAppendingPathComponent:@"test.log"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+
+    fl_trim_log(log);                                           // no log yet: nothing happens
+    CHECK(![fm fileExistsAtPath:log]);
+    write_file(log, 1000000);                                   // at the limit: left as it is
+    fl_trim_log(log);
+    CHECK([[fm attributesOfItemAtPath:log error:nil] fileSize] == 1000000);
+    write_file(log, 1000001);                                   // over it: removed. No old copy is kept today (TESTING.md H22).
+    fl_trim_log(log);
+    CHECK(![fm fileExistsAtPath:log]);
+    [fm removeItemAtPath:dir error:nil];
+}
+
+// ---- stall counters ----
+// Runs fn and returns what it printed.
+static NSString *printed(void (^fn)(void)) {
+    FILE *tmp = tmpfile();
+    fflush(stdout);
+    int saved = dup(1);
+    dup2(fileno(tmp), 1);
+    fn();
+    fflush(stdout);
+    dup2(saved, 1); close(saved);
+    static char buf[8192];
+    rewind(tmp);
+    size_t n = fread(buf, 1, sizeof buf - 1, tmp);
+    buf[n] = 0;
+    fclose(tmp);
+    return @(buf);
+}
+static int stalls_now(void) { int s = -1; fl_stats(NULL, NULL, NULL, &s); return s; }
+
+// A "running" stream with no transfers, so that the watchdog code has nothing to cancel or submit.
+static void fake_stream(void) {
+    running = 1; paused = 0; dev_gone = 0; cap_dead = 0; io_err = 0; inflight = 0; nslots = 0;
+    compressed = comp24 = 0;                                    // so that a stall does not save the stuck frame to disk
+    drive_checked = 1; fb_possible = 0; stall_events = 0; frames_done = 100;
+}
+
+static void test_stall_counter(void) {
+    fake_stream();
+    printed(^{
+        CHECK(fl_tick() == 0 && stalls_now() == 0);             // frames moved since the last call
+        CHECK(fl_tick() == 0 && stalls_now() == 0);             // one quiet tick is not a stall
+        CHECK(fl_tick() == 0 && stalls_now() == 1);
+        int r = 0;
+        for (int i = 0; i < 100 && !r; i++) r = fl_tick();
+        CHECK(r == -2);                                         // gave up and asked for a full restart
+        CHECK(stalls_now() == 1);                               // the retries are the same stall
+        frames_done++; CHECK(fl_tick() == 0 && stalls_now() == 1);   // picture back: the count stays
+        fl_tick(); fl_tick();
+        CHECK(stalls_now() == 2);                               // the next one is counted again
+    });
+
+    // the fast watchdog counts one stall for one gap
+    fake_stream();
+    printed(^{
+        inflight = 1; t_last_done = 1; fw_armed_at = 0;         // the last frame finished long ago
+        pthread_t wd; pthread_create(&wd, NULL, fast_watchdog, NULL);
+        for (int i = 0; i < 1000 && !fw_restart_at; i++) usleep(5000);
+        usleep(1200000);                                        // the restart waits up to 1 s for the transfers
+        running = 0; pthread_join(wd, NULL);
+    });
+    CHECK(stalls_now() == 1);
+    running = 0; inflight = 0; fw_restart_at = 0; t_last_done = 0;
+}
+
+// The late-frame counts and the 5-minute summary of them. A summary once printed 18446744073709551611 (the new
+// stream's count minus the old one's), so a second stream must start from zero.
+static void late_frame(float gap_ms) {
+    late_ring[late_n % 32] = (struct late_rec){ gap_ms, 1, 4, 100, 0, 0, 0 };
+    late_n++;
+}
+static NSString *summary_line(void) {
+    return printed(^{
+        report_late();
+        periodic_summary();                                     // the first call only notes the time
+        summary_at -= 301000000000ull;
+        periodic_summary();
+    });
+}
+static void test_late_counters(void) {
+    out_hz = 60;
+    reset_late_counts();
+    for (int i = 0; i < 5; i++) late_frame(100);                // longer than the queued frames cover
+    for (int i = 0; i < 3; i++) late_frame(30);                 // only reported late
+    CHECK([summary_line() containsString:@"5-minute summary: 5 real stalls, 3 report-only late frames"]);
+    late_frame(100);
+    CHECK([summary_line() containsString:@"5-minute summary: 1 real stalls, 0 report-only late frames"]);   // since the last one
+
+    reset_late_counts();                                        // what fl_start() does for a new stream
+    CHECK(summary_at == 0);
+    CHECK([summary_line() containsString:@"5-minute summary: 0 real stalls, 0 report-only late frames"]);
+    late_frame(30);
+    CHECK([summary_line() containsString:@"5-minute summary: 0 real stalls, 1 report-only late frames"]);
+    reset_late_counts();
+}
+
 int main(void) {
     @autoreleasepool {
         test_versions(); test_modes(); test_weak_link(); test_edid_fallback();
+        test_stream_round_trip(); test_log_trim(); test_stall_counter(); test_late_counters();
         test_stuck_transfers(); test_stalled_is_not_slow(); test_dead_start();
         test_stall_count(); test_drive_first();
     }
