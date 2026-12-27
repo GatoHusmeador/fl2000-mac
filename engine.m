@@ -1191,6 +1191,33 @@ static int dead_starts;                  // streams in a row that were given up 
 static void tick_reset(void) { tk_last = 0; stall_counted = 0; tk_stalled = tk_attempts = 0; }
 static int stuck_limit(unsigned long done, int tries) { return !done && tries < DEAD_START_TRIES ? DEAD_START_TICKS : STUCK_TICKS; }
 
+// ---------------- diagnostics for the dead start (#90): logging only ----------------
+static uint64_t diag_t0;                       // when this start began
+static const char *diag_last = "none";         // the last start step reached
+static unsigned diag_ms(void) { return diag_t0 ? (unsigned)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - diag_t0) / 1000000) : 0; }
+static void diag_step(const char *name) { diag_last = name; printf("diag: +%u ms %s (%lu frames sent)\n", diag_ms(), name, frames_done); }
+// Reads of its own: a failure is printed and does not set io_err, so it changes nothing else. Reading 0x8000 clears
+// its report bits, so this is only called where nothing waits on them.
+static void diag_state(const char *when) {
+    static const uint16_t regs[] = { 0x8000, R_PXCLK, R_PLL, R_RST, R_CTRL3, R_USB_LPM, R_USB_CTRL };
+    char line[256]; int n = 0;
+    for (unsigned i = 0; i < sizeof regs / sizeof *regs; i++) {
+        unsigned char b[4];
+        int r = libusb_control_transfer(h, 0xC0, 0x40, 0, regs[i], b, 4, 200);
+        if (r == 4) n += snprintf(line + n, sizeof line - n, " %04x=%08x", regs[i], b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24);
+        else n += snprintf(line + n, sizeof line - n, " %04x=failed(%d)", regs[i], r);
+        if (r == LIBUSB_ERROR_NO_DEVICE) break;
+    }
+    printf("diag: +%u ms registers %s:%s\n", diag_ms(), when, line);
+    if (has_bridge && !io_err) {               // does the HDMI chip still answer, and does it see the monitor?
+        uint8_t v = it_rd(0x0E);
+        if (io_err) printf("diag: +%u ms HDMI chip %s: no answer\n", diag_ms(), when);
+        else printf("diag: +%u ms HDMI chip %s: status 0x0E=%02x\n", diag_ms(), when, v);
+        io_err = 0;
+    }
+    fflush(stdout);
+}
+
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
 static SCStreamConfiguration *scfg;
@@ -1212,12 +1239,19 @@ int fl_present(void) {
     if (!scan && libusb_init(&scan)) return 0;
     libusb_device **list;
     ssize_t n = libusb_get_device_list(scan, &list);
-    int found = 0;
+    int found = 0, bus = 0, addr = 0;
     for (ssize_t i = 0; i < n; i++) {
         struct libusb_device_descriptor d;
-        if (!libusb_get_device_descriptor(list[i], &d) && d.idVendor == 0x1d5c && d.idProduct == 0x2000) { found = 1; link_speed = libusb_get_device_speed(list[i]); }
+        if (!libusb_get_device_descriptor(list[i], &d) && d.idVendor == 0x1d5c && d.idProduct == 0x2000) { found = 1; link_speed = libusb_get_device_speed(list[i]); bus = libusb_get_bus_number(list[i]); addr = libusb_get_device_address(list[i]); }
     }
     if (n >= 0) libusb_free_device_list(list, 1);
+    static int last_at = -1;                     // a new address means the adapter left and came back (#90)
+    int at = found ? bus << 8 | addr : 0;
+    if (n >= 0 && at != last_at) {
+        if (found) printf("diag: adapter on USB at bus %d address %d\n", bus, addr);
+        else if (last_at > 0) printf("diag: adapter no longer on USB\n");
+        last_at = at;
+    }
     return found;
 }
 
@@ -1233,6 +1267,8 @@ int fl_monitor_present(void) {
 }
 
 void fl_stop(void) {
+    if (st_stream || st_slots) printf("diag: stopping +%u ms after the start began; last step: %s; %lu frames sent%s\n",
+                                      diag_ms(), diag_last, frames_done, dev_gone ? "; adapter gone" : io_err ? "; register access failed" : "");
     if (st_stream) {
         dispatch_semaphore_t s = dispatch_semaphore_create(0);
         [stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(s); }];
@@ -1441,6 +1477,7 @@ static unsigned black_stream(uint8_t *o) {
 }
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
+    diag_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); diag_last = "none";
     fl_present();                                           // reads the link speed
     usb2 = link_speed > 0 && link_speed < LIBUSB_SPEED_SUPER;
     if (!strcmp(want, "auto")) want = usb2 ? "720p" : "1080p";   // USB 2.0 links: 720p60 is the default
@@ -1488,6 +1525,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     uint32_t id = 0;
     has_bridge = bridge_probe(&id);
     if (io_err) FAIL("USB register access failed");
+    diag_step("adapter opened");
     if (!has_bridge) printf("no IT66121 on this adapter: using the VGA output (no HDMI audio set-up)\n");
     else if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
@@ -1498,6 +1536,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
     // Status bit 0 is the chip's "monitor connected". A monitor that answers with its identity counts too, in case the bit lies.
     if (!edid.valid && !edid_seen && !(fl_rd(0x8000) & 1) && !io_err) { snprintf(err, errlen, "no monitor on the adapter's HDMI port"); fl_stop(); return FL_NO_MONITOR; }
+    diag_step("monitor identity read");
     build_modes();
     struct mode m = {0};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, want)) m = modes[i];
@@ -1586,6 +1625,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         if (slots[i].parked) continue;
         submit_pair(&slots[i]);
     }
+    diag_step("streaming started");
     usleep(300000);
     if (fb_possible) {                              // before the monitor is switched on, so a fallback here is not seen
         unsigned long f0 = frames_done; uint64_t p0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1606,9 +1646,12 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         if (paused) { resume_stream(); usleep(300000); }
     }
 
+    diag_step("link check done");
+    diag_state("at the link check");
     prog_bridge(m);
     if (audio_on && has_bridge) { audio_setup(m.name); usleep(1500000); audio_report(); }
     if (io_err) FAIL("USB register access failed (bridge setup)");
+    diag_step("HDMI and audio set up");
     printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
 
 
@@ -1726,6 +1769,8 @@ retry_virtual_display:;
     adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0; summary_at = 0; summary_real = summary_rep = 0;
     fw_armed_at = frames_done;                       // set-up is done: a stream that is already stuck restarts at once
     printf("virtual display %u is live\n", vid); fflush(stdout);
+    diag_step("set-up complete");
+    diag_state("after set-up");
     // Reading the status acknowledges the chip's reports, so that the next change sends a new one.
     mon_reports = chip_total; mon_seen = fl_rd(0x8000) & 1;
     return 0;
@@ -1915,7 +1960,7 @@ int fl_tick(void) {
     tk_stalled++;
     if (tk_stalled >= 2 && (tk_stalled - 2) % 4 == 0 && tk_attempts < 8) {
         // counted by the fast watchdog and no frame since: the same stall
-        if (!tk_attempts && stall_counted != frames_done + 1) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); }
+        if (!tk_attempts && stall_counted != frames_done + 1) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); diag_state("at the stall"); }
         tk_attempts++;
         io_err = 0;
         fl_upd(R_PXCLK, 1u << 12, 1u << 12);     // clear the line-buffer flags
@@ -1924,7 +1969,7 @@ int fl_tick(void) {
         fflush(stdout);
     }
     if (tk_stalled > stuck_limit(frames_done, dead_starts)) {     // ask for a full restart
-        if (!frames_done) { dead_starts++; printf("  no frame since the stream started\n"); fflush(stdout); }
+        if (!frames_done) { dead_starts++; printf("  no frame since the stream started\n"); diag_state("giving up on a dead start"); }
         return -2;
     }
     return 0;
