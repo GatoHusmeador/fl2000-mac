@@ -1218,6 +1218,9 @@ static void diag_state(const char *when) {
     fflush(stdout);
 }
 
+static int dead_at_link_check(unsigned long done, int tries) { return !done && tries < DEAD_START_TRIES; }
+int fl_usb_failed(void) { return io_err || dev_gone; }
+
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
 static SCStreamConfiguration *scfg;
@@ -1634,6 +1637,14 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         double fps = (frames_done - f0) * 1e9 / (p1 - p0);
         int stuck = stream_stalled(p1, t_last_done);
         printf("link check: %.0f frames a second at 1080p%s\n", fps, stuck ? " (the stream is stalled: not a measure of the link)" : "");
+        if (dead_at_link_check(frames_done, dead_starts)) {       // don't finish setting up a stream that is already dead
+            dead_starts++;
+            printf("  no frame since the stream started: starting again\n");
+            diag_state("giving up on a dead start at the link check");
+            snprintf(err, errlen, "the adapter took no picture data");
+            fl_stop();
+            return FL_DEAD_START;
+        }
         int o = !stuck && fps < WEAK_START_FPS ? pick_output(fps * frame_bytes) : -1;
         if (o >= 0 && pause_stream()) {
             use_output(o);

@@ -42,7 +42,10 @@ const char *fl_requested_mode(void);
 // display and start streaming. Blocks for about 3 seconds.
 // Returns 0 on success; otherwise -1 with a message in err, and everything is cleaned up.
 #define FL_NO_MONITOR (-2)                 // fl_start(): nothing is plugged into the adapter's HDMI port
+#define FL_DEAD_START (-3)                 // fl_start(): not one frame got through; start again at once (at most twice in a row)
 int fl_start(const char *mode, enum fl_format format, char *err, size_t errlen);
+// 1 if the last start failed because the adapter stopped answering or left USB: worth a quick retry.
+int fl_usb_failed(void);
 // 1 if the adapter reports a monitor on its HDMI port. Only for use while stopped.
 int fl_monitor_present(void);
 

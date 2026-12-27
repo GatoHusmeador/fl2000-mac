@@ -33,7 +33,9 @@ int main(int argc, char **argv) {
                 else if (!strcmp(argv[i], "50")) r50 = 1;
             }
             fl_set_weak(give, r40, r50);
-            if (fl_start(mode, fmt, err, sizeof err)) {
+            int rc;
+            while ((rc = fl_start(mode, fmt, err, sizeof err)) == FL_DEAD_START) usleep(2000000);   // gives up by itself after two
+            if (rc) {
                 fprintf(stderr, "failed: %s\n", err);
                 exit(2);
             }
