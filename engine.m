@@ -601,6 +601,7 @@ struct late_rec { float gap_ms; int inflight, active; unsigned kb; unsigned long
 static struct late_rec late_ring[32];
 static volatile unsigned long late_n; static unsigned long late_printed, late_last_cap, late_bus, late_host;
 static uint64_t summary_at; static unsigned long summary_real, summary_rep;   // the 5-minute summary: when it was last printed, and the counts then
+static void reset_late_counts(void) { late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0; summary_at = 0; summary_real = summary_rep = 0; }
 static unsigned long adapt_seen; static uint64_t adapt_calm;
 static volatile uint64_t settle_until;                     // late frames during start-up warm-up do not count
 // Color tint: f.lux, Night Shift and friends set a gamma table on the display. The capture is taken
@@ -1298,6 +1299,7 @@ int fl_usb_failed(void) { return io_err || dev_gone; }
 
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
+static NSString *vdisplay_desc;                             // what it was created with: a kept display is reused only if this is unchanged
 static SCStreamConfiguration *scfg;
 static Cap *cap;
 static int st_ctx, st_h, st_claimed, st_thread, st_slots, st_stream;
@@ -1344,7 +1346,9 @@ int fl_monitor_present(void) {
     return r == 4 && (b[0] & 1);
 }
 
-void fl_stop(void) {
+void fl_drop_display(void) { if (vdisplay) on_main(^{ vdisplay = nil; }); }
+
+static void stop(int keep_display) {
     if (st_stream || st_slots) printf("diag: stopping +%u ms after the start began; last step: %s; %lu frames sent%s\n",
                                       diag_ms(), diag_last, frames_done, dev_gone ? "; adapter gone" : io_err ? "; register access failed" : "");
     if (st_stream) {
@@ -1378,9 +1382,11 @@ void fl_stop(void) {
     if (st_ctx) { libusb_exit(ctx); ctx = NULL; st_ctx = 0; }
     gpu_teardown();
     for (int i = 0; i < NBUF; i++) { free(bufs[i]); bufs[i] = NULL; }
-    if (vdisplay) on_main(^{ vdisplay = nil; });
+    if (!keep_display) fl_drop_display();
     paused = 0;
 }
+void fl_stop(void) { stop(0); }
+void fl_stop_keep_display(void) { stop(1); }
 
 #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); fl_stop(); return -1; } while (0)
 
@@ -1552,6 +1558,18 @@ static unsigned black_stream(uint8_t *o) {
     for (; p + run < total; p += run) n = comp24 ? put_run24(o, n, 0, run) : put_run((uint16_t *)o, n, 0, run);
     return comp24 ? finish_stream24(o, put_run24_end(o, n, 0, total - p))
                   : finish_stream((uint16_t *)o, put_run_end((uint16_t *)o, n, 0, total - p));
+}
+
+// Is macOS showing this display at exactly this size and rate?
+static int display_mode_is(CGDirectDisplayID d, unsigned w, unsigned h, unsigned hz) {
+    CGDisplayModeRef dm = CGDisplayCopyDisplayMode(d);
+    if (!dm) { printf("kept display: macOS reports no current mode\n"); return 0; }
+    int is = CGDisplayModeGetWidth(dm) == w && CGDisplayModeGetHeight(dm) == h &&
+             CGDisplayModeGetPixelWidth(dm) == w && CGDisplayModeGetPixelHeight(dm) == h && fabs(CGDisplayModeGetRefreshRate(dm) - hz) < 1;
+    if (!is) printf("kept display: macOS shows %zux%zu (%zux%zu pixels) at %g Hz, wanted %ux%u at %u Hz\n", CGDisplayModeGetWidth(dm), CGDisplayModeGetHeight(dm),
+                    CGDisplayModeGetPixelWidth(dm), CGDisplayModeGetPixelHeight(dm), CGDisplayModeGetRefreshRate(dm), w, h, hz);
+    CGDisplayModeRelease(dm);
+    return is;
 }
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
@@ -1747,7 +1765,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     int generic_ident = bad_ident_set && bad_ident[0] == edid.vendor && bad_ident[1] == edid.product && bad_ident[2] == edid.serial;
 retry_virtual_display:;
     __block CGVirtualDisplay *vd = nil;
-    __block BOOL vok = NO;
+    __block BOOL vok = NO, reused = NO, stale = NO;
     unsigned vw = desk_w, vh = desk_h;             // macOS keeps this size even when less is sent
     on_main(^{
         CGVirtualDisplayDescriptor *d = [[CGVirtualDisplayDescriptor alloc] init];
@@ -1761,22 +1779,44 @@ retry_virtual_display:;
             d.bluePrimary = CGPointMake(edid.prim[4], edid.prim[5]); d.whitePoint = CGPointMake(edid.prim[6], edid.prim[7]);
         }
         d.queue = dispatch_get_main_queue();
-        vd = [[CGVirtualDisplay alloc] initWithDescriptor:d];
         CGVirtualDisplaySettings *vs = [[CGVirtualDisplaySettings alloc] init];
         vs.hiDPI = 0;
         NSMutableArray *ml = [NSMutableArray arrayWithObject:[[CGVirtualDisplayMode alloc] initWithWidth:vw height:vh refreshRate:cur_hz]];
+        NSMutableArray *sizes = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"%ux%u@%u", vw, vh, cur_hz]];
         for (int k = 0; k < navail; k++)                                      // the others, chosen in macOS Displays settings
-            if (avail[k].hd != vw || avail[k].vd != vh || mode_hz(&avail[k]) != cur_hz) [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:avail[k].hd height:avail[k].vd refreshRate:mode_hz(&avail[k])]];
+            if (avail[k].hd != vw || avail[k].vd != vh || mode_hz(&avail[k]) != cur_hz) {
+                [ml addObject:[[CGVirtualDisplayMode alloc] initWithWidth:avail[k].hd height:avail[k].vd refreshRate:mode_hz(&avail[k])]];
+                [sizes addObject:[NSString stringWithFormat:@"%ux%u@%u", avail[k].hd, avail[k].vd, mode_hz(&avail[k])]];
+            }
+        NSMutableString *desc = [NSMutableString stringWithFormat:@"%@ %u %u %u, monitor %u %u %u, %u %u mm, colors", d.name, d.vendorID, d.productID, d.serialNum,
+                                 edid.vendor, edid.product, edid.serial, edid.mm_w, edid.mm_h];
+        for (int k = 0; k < 8; k++) [desc appendFormat:@" %g", edid.prim[k]];
+        [sizes sortUsingSelector:@selector(compare:)];                      // the same modes in another order are the same display
+        [desc appendFormat:@", %@", [sizes componentsJoinedByString:@" "]];
+        if (vdisplay) {                                       // kept over a restart (fl_stop_keep_display)
+            BOOL same = [desc isEqualToString:vdisplay_desc];
+            if (!same) printf("kept display: its description changed\n  was: %s\n  now: %s\n", vdisplay_desc.UTF8String, desc.UTF8String);
+            if (same && display_mode_is(vdisplay.displayID, vw, vh, cur_hz)) { vd = vdisplay; vok = reused = YES; }
+            else { vdisplay = nil; stale = YES; }
+            return;
+        }
+        vd = [[CGVirtualDisplay alloc] initWithDescriptor:d];
         vs.modes = ml;
         vok = vd && [vd applySettings:vs];
-        vdisplay = vd;
+        vdisplay = vd; vdisplay_desc = desc;
     });
+    if (stale) {
+        printf("not reusing the kept virtual display; creating a new one\n"); fflush(stdout);
+        usleep(1500000);
+        goto retry_virtual_display;
+    }
     if (!vok) FAIL("could not create the virtual display (the private API may have changed)");
-    usleep(2000000);
+    if (reused) { printf("keeping the virtual display\n"); fflush(stdout); }
+    else usleep(2000000);
 
     // macOS remembers the last resolution used on "this monitor" and offers scaled modes, so a
     // 1080p session could silently come up at 720p and be stretched. Force the matching mode.
-    on_main(^{
+    if (!reused) on_main(^{                        // a kept display is already in the right mode (checked above)
         NSDictionary *opt = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
         NSArray *all = CFBridgingRelease(CGDisplayCopyAllDisplayModes(vd.displayID, (__bridge CFDictionaryRef)opt));
         for (NSObject *o in all) {
@@ -1789,7 +1829,7 @@ retry_virtual_display:;
             }
         }
     });
-    usleep(500000);
+    if (!reused) usleep(500000);
 
     __block SCDisplay *target = nil; __block NSError *serr = nil;
     unsigned vid = vd.displayID;
@@ -1806,6 +1846,12 @@ retry_virtual_display:;
         if (target || serr) break;
         if (attempt == 0) { printf("waiting for macOS to offer the virtual display (if a display choice pops up, pick Extend Display)\n"); fflush(stdout); }
         usleep(1000000);
+    }
+    if (!serr && !target && reused) {              // a new display first, before blaming the monitor's identity
+        printf("macOS did not offer the kept virtual display; creating a new one\n"); fflush(stdout);
+        on_main(^{ vdisplay = nil; vd = nil; });
+        usleep(1500000);
+        goto retry_virtual_display;
     }
     if (!serr && !target && edid.valid && !generic_ident) {
         printf("macOS did not offer the virtual display under this monitor's own vendor/product/serial; retrying with a generic one\n"); fflush(stdout);
@@ -1853,7 +1899,7 @@ retry_virtual_display:;
     st_stream = 1;
     settle_until = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 8000000000ull;
     weak_from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + WEAK_WARMUP_NS;
-    adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0; summary_at = 0; summary_real = summary_rep = 0;
+    adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); reset_late_counts();
     fw_armed_at = frames_done;                       // set-up is done: a stream that is already stuck restarts at once
     printf("virtual display %u is live\n", vid); fflush(stdout);
     diag_step("set-up complete");

@@ -113,10 +113,12 @@ Covered today:
 - Mode selection from a made-up EDID, no duplicates, fallback-only modes hidden, the USB 2.0 limit.
 - The weak-link step order for each "When the connection is weak" choice.
 - Stalled streams, with the USB calls faked: transfers still in flight are not sent again, a stall is not read as a weak link, and when a full restart is asked for.
+- The compressed stream: the engine's run writers and black start frames, read back by a small decoder (every pixel, the ending, the padding). Which pixels join a run is decided on the GPU, so that part is `make gpu-test`.
+- The log limit: kept up to 1 MB, removed above it.
+- The stall counters: one count per stall, and late-frame counts that start from zero with each stream.
 
 Still to add (each is a good first contribution; use made-up data, never a captured EDID that carries a serial number):
-- Compression round trip: encode a made-up picture and decode it with a reference decoder (`make gpu-test` covers the GPU side today and needs a GPU).
-- Log rotation and the stall counters (including that they never wrap).
+- Log rotation that keeps the old file (the app removes it today).
 
 When you add a test, break the code on purpose once and check the test fails.
 
