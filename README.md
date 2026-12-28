@@ -8,8 +8,16 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Current release: [0.4.11](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
+> **Current release: [0.4.12](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
 > Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
+
+## New in 0.4.12
+
+- **A blank screen after plugging in the adapter is fixed in our tests** (#90). The app now ejects the adapter's installer drive first and starts the picture only when that has finished; before, the adapter could reset or send nothing. A start takes a few seconds longer for it.
+- **A start that fails anyway is retried sooner**: a stream that never gets a frame through, or an adapter that drops off USB during set-up.
+- **Changing the resolution keeps the display**, so it stays where you arranged it and its windows stay on it (#89). If it cannot be reused, a new one is made as before.
+- **More of the log explains a failed start**: step times, drive events and the adapter's registers.
+- For contributors: tests for the compressed stream, log trimming and the stall counters (#63).
 
 ## New in 0.4.11
 
@@ -115,7 +123,7 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 - The display is named and identified from the monitor's own **EDID** (name, size, color primaries), so macOS treats it
   like that monitor and color management matches an identical monitor on another port.
 - **Night Shift and f.lux** tints are applied to the frames (the capture is taken before any tint).
-- The adapter's built-in installer drive is ejected when the app connects, without reading its files.
+- The adapter's built-in installer drive is ejected before the picture starts, without reading its files.
 - Menu: status, Enable extra display, HDMI audio, When the connection is weak, Open at login, Show log
   (`~/Library/Logs/FL2000Display.log`, timestamped), Check for Updates, About, Quit.
 
@@ -200,6 +208,9 @@ but did not remove it: on Windows it is mostly stable, not perfect.
   hours streaming, the rest mostly asleep) the app did not crash or fail a start; there were three brief stalls, and one
   plug-in left the screen blank for about 45 seconds before recovering
   ([#90](https://github.com/GatoHusmeador/fl2000-mac/issues/90)). A further stall came from a deliberate resolution change.
+- 0.4.12 (test builds of the same changes), 1080p60 raw and compressed 720p60, one adapter with an IT66121: 13 reconnects after
+  the eject change with no dead start (before it, 4 of 9 starts were dead); USB 2.0, two replugs, a sleep and wake and about
+  50 minutes of streaming with no stream restart; a USB 3.0 wake after a night asleep. Not run: a 24-hour soak on the final build.
 - Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. The extra display appears only after you
   unlock.
 
@@ -255,7 +266,6 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 
 ## Planned
 
-- More software tests that need no adapter (#63): the compression round trip, log rotation and the stall counters. Marked **good first issue**.
 - Remove the saved refresh-rate setting once the monitor's EDID decides every case (#69).
 
 To help, read [CONTRIBUTING.md](CONTRIBUTING.md) first: it covers how to propose a change, what to test and on which link, the licence rules, and how to report an issue.
