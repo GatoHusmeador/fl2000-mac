@@ -30,6 +30,7 @@
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
 #import <DiskArbitration/DiskArbitration.h>
+#include <sys/time.h>
 
 static int verbose = 0;
 static int io_err = 0;                 // set on any failed register access
@@ -147,6 +148,80 @@ static void hide_drive(void) {
         printf("adapter's installer drive: %s\n", done.terminationStatus ? "could not eject" : "ejected"); fflush(stdout);
     };
     if (![t launchAndReturnError:nil]) { printf("adapter's installer drive: could not eject\n"); fflush(stdout); }
+}
+
+
+// Before a start (#90): every dead start seen began just after macOS mounted this drive, and the adapter then reset when
+// the drive was ejected. So on a new attach, wait for the mount, eject, pause, and only then touch the adapter.
+#define DRIVE_MOUNT_CAP_MS 4000          // start anyway if nothing has mounted by then (mounts seen: under 2 s)
+#define DRIVE_EJECT_CAP_MS 30000         // and if an eject still runs by then: one took 21 s after a wake, and the adapter reset as it ended
+#define DRIVE_SETTLE_MS 1000             // after the eject
+enum { DRIVE_WAIT, DRIVE_EJECT, DRIVE_GO };
+enum { EJECT_NONE, EJECT_RUNNING, EJECT_DONE };
+static int drive_step(int fresh, int mounted, int eject, uint64_t waited_ms, uint64_t ejected_ms) {
+    if (eject == EJECT_RUNNING) return waited_ms >= DRIVE_EJECT_CAP_MS ? DRIVE_GO : DRIVE_WAIT;
+    if (eject == EJECT_DONE) return ejected_ms >= DRIVE_SETTLE_MS ? DRIVE_GO : DRIVE_WAIT;
+    if (mounted) return DRIVE_EJECT;
+    return fresh && waited_ms < DRIVE_MOUNT_CAP_MS ? DRIVE_WAIT : DRIVE_GO;    // not fresh: it was ejected before
+}
+static uint64_t drive_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
+// Wall clock to the millisecond, to line these up with the macOS log.
+static void drive_log(uint64_t attached, const char *what) {
+    struct timeval tv; gettimeofday(&tv, NULL); struct tm tm; localtime_r(&tv.tv_sec, &tm);
+    printf("diag: drive %02d:%02d:%02d.%03d +%llu ms %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000),
+           attached ? (unsigned long long)(drive_ms() - attached) : 0ull, what);
+    fflush(stdout);
+}
+static uint64_t usb_entry_id(void) {                        // new on every attach, 0 = not found
+    CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it)) return 0;
+    uint64_t id = 0;
+    for (io_service_t d; !id && (d = IOIteratorNext(it)); IOObjectRelease(d)) {
+        NSNumber *vid = CFBridgingRelease(IORegistryEntryCreateCFProperty(d, CFSTR("idVendor"), NULL, 0));
+        NSNumber *pid = CFBridgingRelease(IORegistryEntryCreateCFProperty(d, CFSTR("idProduct"), NULL, 0));
+        if (vid.unsignedIntValue == 0x1d5c && pid.unsignedIntValue == 0x2000) IORegistryEntryGetRegistryEntryID(d, &id);
+    }
+    IOObjectRelease(it);
+    return id;
+}
+static volatile int eject_state;
+static volatile uint64_t eject_done_ms, eject_id;
+int fl_drive_clear(void) {
+    static uint64_t seen_id, attached; static int fresh, saw_disk, saw_mount, told;
+    uint64_t id = usb_entry_id();
+    if (!id) return 1;                                      // fl_start() reports a missing adapter
+    if (id != seen_id) {
+        fresh = seen_id != 0;                               // at launch the adapter may have been here for hours
+        seen_id = id; attached = drive_ms(); eject_id = id; eject_state = EJECT_NONE; saw_disk = saw_mount = told = 0;
+        drive_log(attached, fresh ? "new attach" : "adapter already attached");
+    }
+    NSString *disk = installer_disk();
+    if (disk && !saw_disk) { saw_disk = 1; drive_log(attached, "disk appeared"); }
+    int mounted = disk && disk_mounted(disk);
+    if (mounted && !saw_mount) { saw_mount = 1; drive_log(attached, "disk mounted"); }
+    uint64_t now = drive_ms();
+    int step = drive_step(fresh, mounted, eject_state, now - attached, eject_state == EJECT_DONE ? now - eject_done_ms : 0);
+    if (step == DRIVE_EJECT) {
+        NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = @[@"eject", disk];
+        t.standardOutput = [NSPipe pipe]; t.standardError = [NSPipe pipe];
+        uint64_t began = attached;
+        t.terminationHandler = ^(NSTask *done) {
+            drive_log(began, done.terminationStatus ? "eject failed" : "eject finished");
+            printf("adapter's installer drive: %s\n", done.terminationStatus ? "could not eject" : "ejected"); fflush(stdout);
+            if (eject_id == id) { eject_done_ms = drive_ms(); eject_state = EJECT_DONE; }
+        };
+        eject_state = EJECT_RUNNING;
+        drive_log(attached, "eject started");
+        if (![t launchAndReturnError:nil]) { eject_done_ms = now; eject_state = EJECT_DONE; drive_log(attached, "eject could not run"); }
+        return 0;
+    }
+    if (step == DRIVE_GO && !told) {
+        told = 1;
+        drive_log(attached, eject_state == EJECT_DONE ? "ready: ejected" : eject_state == EJECT_RUNNING ? "ready: gave up waiting for the eject"
+                            : fresh ? "ready: nothing mounted in time" : "ready: nothing to eject");
+    }
+    return step == DRIVE_GO;
 }
 
 // ---------------- EDID: the monitor's identity block, read through the adapter ----------------
@@ -549,10 +624,11 @@ static volatile int running = 0, paused = 0, dev_gone = 0, cap_dead = 0;
 static volatile unsigned long frames_done = 0, stream_errors = 0, captured = 0;
 static volatile int inflight = 0;
 static int stall_events = 0;
+static volatile unsigned long stall_counted;    // frames_done + 1 when the fast watchdog last counted a stall, 0 = not yet
 static volatile uint64_t t_last_done = 0, fw_restart_at = 0, fw_last_good = 0;
 
 #define MAXCH 16
-struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked; volatile uint64_t t_sub; int fresh; };
+struct slot { struct libusb_transfer *frame[MAXCH], *zlp; int buf; volatile int parked, busy; volatile uint64_t t_sub; int fresh; };   // busy: transfers in flight
 static int nch = 1;                                       // frame chunks per transfer (1 = whole frame in one transfer)
 void fl_set_chunks(int n) { nch = n < 1 ? 1 : n > MAXCH ? MAXCH : n; }
 static struct slot slots[SLOTS];
@@ -576,6 +652,8 @@ static void release_buf(int b) { pthread_mutex_lock(&mu); users[b]--; pthread_mu
 #define WEAK_RUN_FRACTION 0.917                             // later steps: below this, two seconds running
 #define WEAK_WARMUP_NS 3000000000ull                        // not judged this long after the capture starts or a switch
 #define WEAK_HEADROOM 1.05                                  // a fallback is chosen only if the measured rate exceeds its need by this
+#define WEAK_STALL_NS 500000000ull                          // no frame for this long: the stream is stalled, not slow
+static int stream_stalled(uint64_t now, uint64_t last_done) { return !last_done || (now > last_done && now - last_done > WEAK_STALL_NS); }
 enum { OUT_FULL, OUT_720, OUT_30, OUT_40, OUT_50, OUT_16, OUT_C60, OUT_C50, OUT_C40, OUT_C30, NOUT };
 enum { SET_FULL, SET_720, SET_16, NSET };                   // one set of frame buffers per frame size
 static const struct out { const char *mode; int set; unsigned bytes_per_pixel, hz; const char *label; int packed; } outs[NOUT] = {   // packed: compressed 24-bit
@@ -600,7 +678,7 @@ static uint8_t *set_bufs[NSET][NBUF];   // the sets not in use
 static int cur_set = SET_FULL;
 static dispatch_queue_t capq;                               // the capture queue; also used to change buffers safely
 static CVPixelBufferRef last_pb;                            // the latest captured picture, used only on the capture queue
-static uint64_t chk_at; static unsigned long chk_frames; static int chk_slow, chk_stalls;
+static uint64_t chk_at; static unsigned long chk_frames, chk_errors; static int chk_slow, chk_stalls;
 static volatile uint64_t weak_from;                         // late frames count from here on
 static volatile uint64_t weak_gap_at[WEAK_FIRST_GAPS]; static volatile unsigned long weak_gaps;   // the latest late frames
 static void load_set(int n);                                 // defined further down
@@ -677,20 +755,29 @@ static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void frame_done(struct slot *sl, int result);
 static void LIBUSB_CALL frame_cb(struct libusb_transfer *t);
 static void submit_pair(struct slot *sl) {
+    // A slot whose transfers are still in flight is never refilled or resubmitted, whoever asks.
+    if (!__sync_bool_compare_and_swap(&sl->busy, 0, 1)) return;
     sl->buf = acquire_latest();
     sl->fresh = !buf_sent[sl->buf]; buf_sent[sl->buf] = 1;
     sl->t_sub = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     unsigned len = buflen[sl->buf], off = 0, per = nch > 1 ? (((len / nch) + 1023) & ~1023u) : len;
-    int r = 0;
+    int r = 0, sent = 0;
     for (int k = 0; k < nch && off < len && !r; k++) {
         unsigned cl = (k == nch - 1 || off + per >= len) ? len - off : per;
         libusb_fill_bulk_transfer(sl->frame[k], h, EP_OUT, bufs[sl->buf] + off, cl, frame_cb, sl, 10000);
         r = libusb_submit_transfer(sl->frame[k]);
+        if (!r) sent++;
         off += cl;
     }
-    if (r) { if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1; stream_errors++; release_buf(sl->buf); return; }
-    r = libusb_submit_transfer(sl->zlp);
-    if (r) { if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1; stream_errors++; release_buf(sl->buf); return; }
+    if (!r) r = libusb_submit_transfer(sl->zlp);
+    if (r) {
+        if (r == LIBUSB_ERROR_NO_DEVICE) dev_gone = 1;
+        stream_errors++;
+        if (!sent) { release_buf(sl->buf); __sync_lock_release(&sl->busy); }
+        // Part of the frame is queued and nothing will report when it is done: the slot and its buffer stay taken until the next start.
+        else for (int k = 0; k < sent; k++) libusb_cancel_transfer(sl->frame[k]);
+        return;
+    }
     __sync_fetch_and_add(&inflight, 1);
 }
 static void LIBUSB_CALL frame_cb(struct libusb_transfer *t) { note_status(t->status); }
@@ -719,6 +806,7 @@ static void frame_done(struct slot *sl, int result) {
         prev = now;
     }
     release_buf(sl->buf);
+    __sync_lock_release(&sl->busy);                                 // before inflight, so a drained stream has no busy slot
     __sync_fetch_and_sub(&inflight, 1);
     if (running && !paused && !dev_gone && result == XF_OK) {
         if ((int)(sl - slots) < active_slots) {
@@ -783,6 +871,7 @@ static void *fast_watchdog(void *arg) {        // restart as soon as no frame ha
         if (pthread_mutex_trylock(&wd_mu)) continue;
         if (t_last_done == last && !paused && running) {
             stall_events++; fw_last_good = last; fw_restart_at = now;
+            stall_counted = frames_done + 1;                             // fl_tick() does not count this one again
             printf("  !! USB stall #%d; fast watchdog restarting after %.0f ms without a frame\n", stall_events, (now - last) / 1e6); fflush(stdout);
             fl_upd(R_PXCLK, 1u << 12, 1u << 12);
             restart_stream();
@@ -793,6 +882,14 @@ static void *fast_watchdog(void *arg) {        // restart as soon as no frame ha
         pthread_mutex_unlock(&wd_mu);
     }
     return NULL;
+}
+// Fill the queue again. A slot that did not finish in time is left alone and marked as parked; adapt_buffering()
+// wakes it once its transfers have come back.
+static void refill_slots(void) {
+    for (int i = 0; i < nslots; i++) {
+        if (i >= active_slots) slots[i].parked = 1;
+        else if (!(slots[i].parked = slots[i].busy)) submit_pair(&slots[i]);
+    }
 }
 static void restart_stream(void) {
     paused = 1;
@@ -809,7 +906,7 @@ static void restart_stream(void) {
     printf("\n"); fflush(stdout);
     libusb_clear_halt(h, EP_OUT);
     paused = 0;
-    for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
+    refill_slots();
 }
 
 // ---------------- BGRA (macOS) -> wire format: drop alpha, then swap the two dwords of every 8-byte word
@@ -1156,6 +1253,49 @@ static void emit_frame(CVPixelBufferRef pb) {
 // ---------------- test mode: replay made-up desktop pictures, no virtual display or capture ----------------
 #define REPLAY_N 90
 
+// ---------------- stall watchdog state (fl_tick) ----------------
+#define STUCK_TICKS 80              // 250 ms ticks without a frame before a full restart is asked for: 20 s
+// A stream that has not completed one frame since it started is restarted after 5 s: by then fl_start() has been
+// sending for some seconds and several stream restarts have failed, and a frame takes well under a second on any link.
+// Only twice in a row; after that the 20 s apply, so that an adapter that is just slow to start is not restarted for ever.
+#define DEAD_START_TICKS 20
+#define DEAD_START_TRIES 2
+static unsigned long tk_last;
+static int tk_stalled, tk_attempts;
+static int dead_starts;                  // streams in a row that were given up without one frame (kept across starts)
+static void tick_reset(void) { tk_last = 0; stall_counted = 0; tk_stalled = tk_attempts = 0; }
+static int stuck_limit(unsigned long done, int tries) { return !done && tries < DEAD_START_TRIES ? DEAD_START_TICKS : STUCK_TICKS; }
+
+// ---------------- diagnostics for the dead start (#90): logging only ----------------
+static uint64_t diag_t0;                       // when this start began
+static const char *diag_last = "none";         // the last start step reached
+static unsigned diag_ms(void) { return diag_t0 ? (unsigned)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - diag_t0) / 1000000) : 0; }
+static void diag_step(const char *name) { diag_last = name; printf("diag: +%u ms %s (%lu frames sent)\n", diag_ms(), name, frames_done); }
+// Reads of its own: a failure is printed and does not set io_err, so it changes nothing else. Reading 0x8000 clears
+// its report bits, so this is only called where nothing waits on them.
+static void diag_state(const char *when) {
+    static const uint16_t regs[] = { 0x8000, R_PXCLK, R_PLL, R_RST, R_CTRL3, R_USB_LPM, R_USB_CTRL };
+    char line[256]; int n = 0;
+    for (unsigned i = 0; i < sizeof regs / sizeof *regs; i++) {
+        unsigned char b[4];
+        int r = libusb_control_transfer(h, 0xC0, 0x40, 0, regs[i], b, 4, 200);
+        if (r == 4) n += snprintf(line + n, sizeof line - n, " %04x=%08x", regs[i], b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24);
+        else n += snprintf(line + n, sizeof line - n, " %04x=failed(%d)", regs[i], r);
+        if (r == LIBUSB_ERROR_NO_DEVICE) break;
+    }
+    printf("diag: +%u ms registers %s:%s\n", diag_ms(), when, line);
+    if (has_bridge && !io_err) {               // does the HDMI chip still answer, and does it see the monitor?
+        uint8_t v = it_rd(0x0E);
+        if (io_err) printf("diag: +%u ms HDMI chip %s: no answer\n", diag_ms(), when);
+        else printf("diag: +%u ms HDMI chip %s: status 0x0E=%02x\n", diag_ms(), when, v);
+        io_err = 0;
+    }
+    fflush(stdout);
+}
+
+static int dead_at_link_check(unsigned long done, int tries) { return !done && tries < DEAD_START_TRIES; }
+int fl_usb_failed(void) { return io_err || dev_gone; }
+
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
 static SCStreamConfiguration *scfg;
@@ -1177,12 +1317,19 @@ int fl_present(void) {
     if (!scan && libusb_init(&scan)) return 0;
     libusb_device **list;
     ssize_t n = libusb_get_device_list(scan, &list);
-    int found = 0;
+    int found = 0, bus = 0, addr = 0;
     for (ssize_t i = 0; i < n; i++) {
         struct libusb_device_descriptor d;
-        if (!libusb_get_device_descriptor(list[i], &d) && d.idVendor == 0x1d5c && d.idProduct == 0x2000) { found = 1; link_speed = libusb_get_device_speed(list[i]); }
+        if (!libusb_get_device_descriptor(list[i], &d) && d.idVendor == 0x1d5c && d.idProduct == 0x2000) { found = 1; link_speed = libusb_get_device_speed(list[i]); bus = libusb_get_bus_number(list[i]); addr = libusb_get_device_address(list[i]); }
     }
     if (n >= 0) libusb_free_device_list(list, 1);
+    static int last_at = -1;                     // a new address means the adapter left and came back (#90)
+    int at = found ? bus << 8 | addr : 0;
+    if (n >= 0 && at != last_at) {
+        if (found) printf("diag: adapter on USB at bus %d address %d\n", bus, addr);
+        else if (last_at > 0) printf("diag: adapter no longer on USB\n");
+        last_at = at;
+    }
     return found;
 }
 
@@ -1198,6 +1345,8 @@ int fl_monitor_present(void) {
 }
 
 void fl_stop(void) {
+    if (st_stream || st_slots) printf("diag: stopping +%u ms after the start began; last step: %s; %lu frames sent%s\n",
+                                      diag_ms(), diag_last, frames_done, dev_gone ? "; adapter gone" : io_err ? "; register access failed" : "");
     if (st_stream) {
         dispatch_semaphore_t s = dispatch_semaphore_create(0);
         [stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(s); }];
@@ -1280,9 +1429,9 @@ static int pause_stream(void) {
     for (int i = 0; i < 1000 && inflight > 0; i++) usleep(1000);
     return inflight <= 0;
 }
-static void resume_stream(void) {
+static void resume_stream(void) {      // safe after a failed pause_stream() too: slots still in flight are skipped
     paused = 0;
-    for (int i = 0; i < nslots; i++) { if (i < active_slots) { slots[i].parked = 0; submit_pair(&slots[i]); } else slots[i].parked = 1; }
+    refill_slots();
 }
 static void load_set(int n) {
     if (n == cur_set) return;
@@ -1370,9 +1519,10 @@ static void fall_back(int o) {
 }
 static void check_link(void) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (!fb_possible || now < weak_from) { chk_at = 0; return; }
+    if (!fb_possible || now < weak_from || dev_gone || stream_stalled(now, t_last_done)) { chk_at = 0; chk_slow = 0; return; }
     int first = cur_out == OUT_FULL;
-    if (chk_at && stall_events != chk_stalls) chk_at = 0;          // a stall restart is not a slow link: start over
+    // a stall restart or a failed transfer (an unplug) is not a slow link: start over
+    if (chk_at && (stall_events != chk_stalls || stream_errors != chk_errors)) { chk_at = 0; chk_slow = 0; }
     if (chk_at) {
         // weak_gaps % WEAK_FIRST_GAPS is the oldest of the latest few
         uint64_t oldest = weak_gap_at[weak_gaps % WEAK_FIRST_GAPS];
@@ -1388,7 +1538,7 @@ static void check_link(void) {
             chk_slow = 0;
         }
     }
-    chk_at = now; chk_frames = frames_done; chk_stalls = stall_events;
+    chk_at = now; chk_frames = frames_done; chk_stalls = stall_events; chk_errors = stream_errors;
 }
 
 // The black frames sent until the first capture, for a USB 2 link. A plain black frame compresses to a few bytes, and
@@ -1405,6 +1555,8 @@ static unsigned black_stream(uint8_t *o) {
 }
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
+    diag_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); diag_last = "none";
+    drive_log(0, "adapter set-up begins");
     fl_present();                                           // reads the link speed
     usb2 = link_speed > 0 && link_speed < LIBUSB_SPEED_SUPER;
     if (!strcmp(want, "auto")) want = usb2 ? "720p" : "1080p";   // USB 2.0 links: 720p60 is the default
@@ -1415,6 +1567,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
     io_err = 0; dev_gone = 0; cap_dead = 0; running = 0; paused = 0; inflight = 0;
     frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0; tint_poll = 0;
+    tick_reset();
     memset(users, 0, sizeof users); memset(buf_t, 0, sizeof buf_t); memset(buf_sent, 0, sizeof buf_sent);
     comp24 = format == FL_COMPRESSED24;
     compressed = format == FL_COMPRESSED || comp24;
@@ -1451,6 +1604,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     uint32_t id = 0;
     has_bridge = bridge_probe(&id);
     if (io_err) FAIL("USB register access failed");
+    diag_step("adapter opened");
     if (!has_bridge) printf("no IT66121 on this adapter: using the VGA output (no HDMI audio set-up)\n");
     else if ((id & 0xffff) != 0x4954 || ((id >> 16) & 0xff) != 0x12) FAIL("the HDMI bridge is not an IT66121 (unsupported adapter)");
     read_edid();
@@ -1461,6 +1615,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     }
     // Status bit 0 is the chip's "monitor connected". A monitor that answers with its identity counts too, in case the bit lies.
     if (!edid.valid && !edid_seen && !(fl_rd(0x8000) & 1) && !io_err) { snprintf(err, errlen, "no monitor on the adapter's HDMI port"); fl_stop(); return FL_NO_MONITOR; }
+    diag_step("monitor identity read");
     build_modes();
     struct mode m = {0};
     for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++) if (!strcmp(modes[i].name, want)) m = modes[i];
@@ -1533,6 +1688,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
     for (int i = 0; i < nslots; i++) {
         for (int k = 0; k < MAXCH; k++) slots[i].frame[k] = libusb_alloc_transfer(0);
         slots[i].zlp = libusb_alloc_transfer(0);
+        slots[i].busy = 0;
         libusb_fill_bulk_transfer(slots[i].zlp, h, EP_OUT, (unsigned char *)"", 0, zlp_cb, &slots[i], 10000);
     }
     st_slots = 1;
@@ -1548,13 +1704,24 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         if (slots[i].parked) continue;
         submit_pair(&slots[i]);
     }
+    diag_step("streaming started");
     usleep(300000);
     if (fb_possible) {                              // before the monitor is switched on, so a fallback here is not seen
         unsigned long f0 = frames_done; uint64_t p0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         usleep(1000000);
-        double fps = (frames_done - f0) * 1e9 / (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - p0);
-        printf("link check: %.0f frames a second at 1080p\n", fps);
-        int o = fps < WEAK_START_FPS ? pick_output(fps * frame_bytes) : -1;
+        uint64_t p1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        double fps = (frames_done - f0) * 1e9 / (p1 - p0);
+        int stuck = stream_stalled(p1, t_last_done);
+        printf("link check: %.0f frames a second at 1080p%s\n", fps, stuck ? " (the stream is stalled: not a measure of the link)" : "");
+        if (dead_at_link_check(frames_done, dead_starts)) {       // don't finish setting up a stream that is already dead
+            dead_starts++;
+            printf("  no frame since the stream started: starting again\n");
+            diag_state("giving up on a dead start at the link check");
+            snprintf(err, errlen, "the adapter took no picture data");
+            fl_stop();
+            return FL_DEAD_START;
+        }
+        int o = !stuck && fps < WEAK_START_FPS ? pick_output(fps * frame_bytes) : -1;
         if (o >= 0 && pause_stream()) {
             use_output(o);
             prog_timing(out_mode[o], out_pll[o]);
@@ -1566,9 +1733,12 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         if (paused) { resume_stream(); usleep(300000); }
     }
 
+    diag_step("link check done");
+    diag_state("at the link check");
     prog_bridge(m);
     if (audio_on && has_bridge) { audio_setup(m.name); usleep(1500000); audio_report(); }
     if (io_err) FAIL("USB register access failed (bridge setup)");
+    diag_step("HDMI and audio set up");
     printf("adapter up: %ux%u (%s)\n", W, H, comp24 ? "compressed 24-bit" : compressed ? "compressed" : bpp == 2 ? (dither ? "RGB565, dithered" : "RGB565") : "RGB888");
 
 
@@ -1686,17 +1856,14 @@ retry_virtual_display:;
     adapt_seen = 0; adapt_calm = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); late_printed = late_n = 0; late_last_cap = 0; late_bus = late_host = 0; summary_at = 0; summary_real = summary_rep = 0;
     fw_armed_at = frames_done;                       // set-up is done: a stream that is already stuck restarts at once
     printf("virtual display %u is live\n", vid); fflush(stdout);
+    diag_step("set-up complete");
+    diag_state("after set-up");
     // Reading the status acknowledges the chip's reports, so that the next change sends a new one.
     mon_reports = chip_total; mon_seen = fl_rd(0x8000) & 1;
     return 0;
 }
 
 // ---------------- watchdog ----------------
-static unsigned long tk_last = 0;
-static int stall_counted = 0;
-static int tk_stalled = 0, tk_attempts = 0;
-
-
 // Night Shift is not applied through the gamma tables, so ask CoreBrightness. Returns per-channel gains (1 = no tint).
 typedef struct { int hour, minute; } NSTime;
 typedef struct { char active, enabled, sunSchedulePermitted; int mode; NSTime from, to; unsigned long long disableFlags; char available; } NSStatus;
@@ -1840,7 +2007,7 @@ static void adapt_buffering(void) {
         adapt_calm = now; set_level(buf_level - 1); printf("calm for 90 s: buffering relaxed to %u frames\n", frames_for_level(buf_level)); fflush(stdout);
     }
     for (int i = 0; i < active_slots; i++)                          // wake any spare slot that is now needed
-        if (slots[i].parked && running && !paused) { slots[i].parked = 0; submit_pair(&slots[i]); }
+        if (slots[i].parked && !slots[i].busy && running && !paused) { slots[i].parked = 0; submit_pair(&slots[i]); }
 }
 
 int fl_tick(void) {
@@ -1870,7 +2037,8 @@ int fl_tick(void) {
         if (st & 1) mon_seen = 1;
         else if (mon_seen) { printf("monitor unplugged from the adapter\n"); fflush(stdout); return -4; }
     }
-    if (!drive_checked && frames_done > 180) hide_drive();      // about three seconds of picture
+    if (!drive_checked && frames_done > 180 && eject_state != EJECT_RUNNING) hide_drive();   // about three seconds of picture; never a second eject on top of one
+    if (frames_done) dead_starts = 0;
     if (frames_done != tk_last) {
         if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
         tk_last = frames_done; tk_stalled = 0; tk_attempts = 0;
@@ -1878,8 +2046,8 @@ int fl_tick(void) {
     }
     tk_stalled++;
     if (tk_stalled >= 2 && (tk_stalled - 2) % 4 == 0 && tk_attempts < 8) {
-        if (!tk_attempts && !stall_counted) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); }
-        stall_counted = 0;
+        // counted by the fast watchdog and no frame since: the same stall
+        if (!tk_attempts && stall_counted != frames_done + 1) { stall_events++; printf("  !! USB stall #%d; restarting stream\n", stall_events); dump_stalled(stall_events); diag_state("at the stall"); }
         tk_attempts++;
         io_err = 0;
         fl_upd(R_PXCLK, 1u << 12, 1u << 12);     // clear the line-buffer flags
@@ -1887,7 +2055,10 @@ int fl_tick(void) {
         pthread_mutex_lock(&wd_mu); restart_stream(); pthread_mutex_unlock(&wd_mu);
         fflush(stdout);
     }
-    if (tk_stalled > 80) return -2;               // 20 s without a frame: ask for a full restart
+    if (tk_stalled > stuck_limit(frames_done, dead_starts)) {     // ask for a full restart
+        if (!frames_done) { dead_starts++; printf("  no frame since the stream started\n"); diag_state("giving up on a dead start"); }
+        return -2;
+    }
     return 0;
 }
 

@@ -19,6 +19,8 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property AppState state;
 @property(copy) NSString *message;
 @property int ticks, holdoff;                      // holdoff counts 250 ms ticks
+@property BOOL driveWaiting;                       // look every tick while the installer drive is being cleared
+@property int quickRetries;                        // failed starts in a row that were retried after 2 s
 @property BOOL updatePopupOpen;
 @property BOOL sleeping, askedForAccess, noMonitor;
 @property int unlockCheck;                         // tick at which to look for frames after an unlock, 0 = none
@@ -465,11 +467,13 @@ static void failAlert(NSString *what, NSString *why) {
     if (self.holdoff > 0) { self.holdoff--; return; }
     if (self.sleeping || self.screensAsleep || ![self enabled]) return;
     if (self.state == StDisabled || self.state == StSleeping) self.state = StWaiting;
-    if (self.ticks % 8 != 0) return;                       // look for the adapter every 2 s
+    if (self.ticks % 8 != 0 && !self.driveWaiting) return;  // look for the adapter every 2 s
     // With no monitor, only ask the adapter whether one has appeared; try a full start now and then in case it cannot tell.
     if (self.noMonitor && self.ticks % 120 != 0 && fl_present() && !fl_monitor_present()) return;
     if (!fl_present()) {
         self.noMonitor = NO;
+        self.driveWaiting = NO;
+        self.quickRetries = 0;                             // unplugged: the next plug-in starts from nothing
         if (self.state == StError) { self.state = StWaiting; [self refreshUI]; }
         return;
     }
@@ -482,6 +486,8 @@ static void failAlert(NSString *what, NSString *why) {
         [self refreshUI];
         return;
     }
+    self.driveWaiting = !fl_drive_clear();                  // the installer drive first (#90)
+    if (self.driveWaiting) return;
     self.weakLink = nil;
     self.state = StStarting; [self refreshUI];
     char err[256] = "";
@@ -499,12 +505,19 @@ static void failAlert(NSString *what, NSString *why) {
     if (rc == FL_NO_MONITOR) {
         if (!was) printf("%s\n", err);
         self.state = StWaiting; self.message = @""; self.holdoff = 8;
+    } else if (rc == FL_DEAD_START) {
+        self.state = StWaiting; self.message = @""; self.holdoff = 8;
+    } else if (rc && fl_usb_failed() && self.quickRetries < 2) {
+        // The adapter can reset itself just after being plugged in: the next try normally works (#90).
+        self.quickRetries++;
+        printf("start failed: %s; trying again in 2 s\n", err);
+        self.state = StWaiting; self.message = @""; self.holdoff = 8;
     } else if (rc) {
         printf("start failed: %s\n", err);
         self.state = StError; self.message = [NSString stringWithUTF8String:err];
         self.holdoff = 120;                                 // retry in 30 s (a retry blanks the monitor)
     } else {
-        self.state = StRunning; self.message = @"";
+        self.state = StRunning; self.message = @""; self.quickRetries = 0;
         self.usb2 = fl_usb2() != 0;
     }
     [self refreshUI];
