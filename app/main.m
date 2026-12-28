@@ -375,6 +375,7 @@ static void failAlert(NSString *what, NSString *why) {
 // ---------------- engine control (all on self.q) ----------------
 - (void)applySettings {          // settings changed: restart with the new ones
     if (self.state == StRunning || self.state == StStarting) fl_stop();
+    else fl_drop_display();                                 // kept over a resolution change, not restarted yet
     self.state = [self enabled] ? StWaiting : StDisabled;
     self.holdoff = 0;
     [self refreshUI];
@@ -386,7 +387,7 @@ static void failAlert(NSString *what, NSString *why) {
     dispatch_async(self.q, ^{
         printf("%s sleep: stopping the stream\n", NSDate.date.description.UTF8String);
         self.sleeping = YES;
-        if (self.state == StRunning) fl_stop();
+        if (self.state == StRunning) fl_stop(); else fl_drop_display();
         self.state = StSleeping; [self refreshUI];
     });
 }
@@ -406,7 +407,9 @@ static void failAlert(NSString *what, NSString *why) {
 
 // With every display asleep macOS cannot create the virtual display, so a start would fail and be retried all night. Wait for a display to wake instead.
 - (void)screensDidSleep:(NSNotification *)n {
-    dispatch_async(self.q, ^{ if (!self.screensAsleep) printf("%s displays asleep: not starting until one wakes\n", NSDate.date.description.UTF8String); self.screensAsleep = YES; });
+    dispatch_async(self.q, ^{ if (!self.screensAsleep) printf("%s displays asleep: not starting until one wakes\n", NSDate.date.description.UTF8String); self.screensAsleep = YES;
+        if (self.state != StRunning) fl_drop_display();      // no restart until a display wakes
+    });
 }
 - (void)screensDidWake:(NSNotification *)n {
     dispatch_async(self.q, ^{
@@ -456,7 +459,8 @@ static void failAlert(NSString *what, NSString *why) {
             self.noMonitor = r == -4;
             if (r == -3) [self.d setObject:[NSString stringWithUTF8String:fl_requested_mode()] forKey:@"mode"];
             printf("stream ended (%d); stopping\n", r);
-            fl_stop();
+            // another resolution: the virtual display stays for the restart, so it keeps its place and windows
+            if (r == -3 && [self enabled] && !self.screensAsleep) fl_stop_keep_display(); else fl_stop();
             self.state = [self enabled] ? StWaiting : StDisabled;
             self.holdoff = r == -1 ? 8 : 4;
             [self refreshUI];
@@ -471,6 +475,7 @@ static void failAlert(NSString *what, NSString *why) {
     // With no monitor, only ask the adapter whether one has appeared; try a full start now and then in case it cannot tell.
     if (self.noMonitor && self.ticks % 120 != 0 && fl_present() && !fl_monitor_present()) return;
     if (!fl_present()) {
+        fl_drop_display();                                  // unplugged between a resolution change and the restart
         self.noMonitor = NO;
         self.driveWaiting = NO;
         self.quickRetries = 0;                             // unplugged: the next plug-in starts from nothing
@@ -481,6 +486,7 @@ static void failAlert(NSString *what, NSString *why) {
     if (!CGPreflightScreenCaptureAccess()) {
         if (!self.askedForAccess) { self.askedForAccess = YES; CGRequestScreenCaptureAccess(); }
         if (self.state != StError) printf("waiting for Screen Recording permission\n");
+        fl_drop_display();
         self.state = StError;
         self.message = @"allow Screen Recording for FL2000 Display (System Settings > Privacy & Security)";
         [self refreshUI];

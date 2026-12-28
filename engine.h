@@ -74,6 +74,12 @@ unsigned fl_frame_size(void);
 
 // Stop streaming, remove the virtual display and release the adapter. Safe to call any time.
 void fl_stop(void);
+// As fl_stop(), but the virtual display stays, for a restart at another resolution: macOS keeps its windows and its place
+// in the arrangement. The next fl_start() reuses it if it still fits, else replaces it; a failed start removes it. If no
+// start follows, the caller removes it with fl_drop_display() (or fl_stop()).
+void fl_stop_keep_display(void);
+// Removes a kept virtual display. Only for use while stopped.
+void fl_drop_display(void);
 
 // Call every ~250 ms while running. Restarts a stalled stream itself.
 // Returns 0 = healthy, -1 = adapter gone or USB failure, -2 = stuck/capture died (restart needed),
