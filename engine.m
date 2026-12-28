@@ -153,12 +153,13 @@ static void hide_drive(void) {
 
 // Before a start (#90): every dead start seen began just after macOS mounted this drive, and the adapter then reset when
 // the drive was ejected. So on a new attach, wait for the mount, eject, pause, and only then touch the adapter.
-#define DRIVE_MOUNT_CAP_MS 8000          // start anyway if nothing has mounted by then, or an eject still runs
+#define DRIVE_MOUNT_CAP_MS 4000          // start anyway if nothing has mounted by then (mounts seen: under 2 s)
+#define DRIVE_EJECT_CAP_MS 30000         // and if an eject still runs by then: one took 21 s after a wake, and the adapter reset as it ended
 #define DRIVE_SETTLE_MS 1000             // after the eject
 enum { DRIVE_WAIT, DRIVE_EJECT, DRIVE_GO };
 enum { EJECT_NONE, EJECT_RUNNING, EJECT_DONE };
 static int drive_step(int fresh, int mounted, int eject, uint64_t waited_ms, uint64_t ejected_ms) {
-    if (eject == EJECT_RUNNING) return waited_ms >= DRIVE_MOUNT_CAP_MS ? DRIVE_GO : DRIVE_WAIT;
+    if (eject == EJECT_RUNNING) return waited_ms >= DRIVE_EJECT_CAP_MS ? DRIVE_GO : DRIVE_WAIT;
     if (eject == EJECT_DONE) return ejected_ms >= DRIVE_SETTLE_MS ? DRIVE_GO : DRIVE_WAIT;
     if (mounted) return DRIVE_EJECT;
     return fresh && waited_ms < DRIVE_MOUNT_CAP_MS ? DRIVE_WAIT : DRIVE_GO;    // not fresh: it was ejected before
@@ -2036,7 +2037,7 @@ int fl_tick(void) {
         if (st & 1) mon_seen = 1;
         else if (mon_seen) { printf("monitor unplugged from the adapter\n"); fflush(stdout); return -4; }
     }
-    if (!drive_checked && frames_done > 180) hide_drive();      // about three seconds of picture
+    if (!drive_checked && frames_done > 180 && eject_state != EJECT_RUNNING) hide_drive();   // about three seconds of picture; never a second eject on top of one
     if (frames_done) dead_starts = 0;
     if (frames_done != tk_last) {
         if (tk_stalled && tk_attempts) { printf("  recovered (attempt %d)\n", tk_attempts); fflush(stdout); }
