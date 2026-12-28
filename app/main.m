@@ -19,6 +19,7 @@ typedef NS_ENUM(int, AppState) { StWaiting, StStarting, StRunning, StError, StDi
 @property AppState state;
 @property(copy) NSString *message;
 @property int ticks, holdoff;                      // holdoff counts 250 ms ticks
+@property BOOL driveWaiting;                       // look every tick while the installer drive is being cleared
 @property int quickRetries;                        // failed starts in a row that were retried after 2 s
 @property BOOL updatePopupOpen;
 @property BOOL sleeping, askedForAccess, noMonitor;
@@ -466,11 +467,12 @@ static void failAlert(NSString *what, NSString *why) {
     if (self.holdoff > 0) { self.holdoff--; return; }
     if (self.sleeping || self.screensAsleep || ![self enabled]) return;
     if (self.state == StDisabled || self.state == StSleeping) self.state = StWaiting;
-    if (self.ticks % 8 != 0) return;                       // look for the adapter every 2 s
+    if (self.ticks % 8 != 0 && !self.driveWaiting) return;  // look for the adapter every 2 s
     // With no monitor, only ask the adapter whether one has appeared; try a full start now and then in case it cannot tell.
     if (self.noMonitor && self.ticks % 120 != 0 && fl_present() && !fl_monitor_present()) return;
     if (!fl_present()) {
         self.noMonitor = NO;
+        self.driveWaiting = NO;
         self.quickRetries = 0;                             // unplugged: the next plug-in starts from nothing
         if (self.state == StError) { self.state = StWaiting; [self refreshUI]; }
         return;
@@ -484,6 +486,8 @@ static void failAlert(NSString *what, NSString *why) {
         [self refreshUI];
         return;
     }
+    self.driveWaiting = !fl_drive_clear();                  // the installer drive first (#90)
+    if (self.driveWaiting) return;
     self.weakLink = nil;
     self.state = StStarting; [self refreshUI];
     char err[256] = "";

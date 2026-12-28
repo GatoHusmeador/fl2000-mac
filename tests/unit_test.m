@@ -231,6 +231,13 @@ static int ticks_to_restart(void) {
     for (int n = 1; n <= 200; n++) if (fl_tick() == -2) return n;
     return 0;
 }
+static void test_drive_first(void) {
+    CHECK(drive_step(1, 0, EJECT_NONE, 0, 0) == DRIVE_WAIT && drive_step(1, 0, EJECT_NONE, DRIVE_MOUNT_CAP_MS, 0) == DRIVE_GO);
+    CHECK(drive_step(1, 1, EJECT_NONE, 500, 0) == DRIVE_EJECT && drive_step(0, 1, EJECT_NONE, 0, 0) == DRIVE_EJECT);
+    CHECK(drive_step(0, 0, EJECT_NONE, 0, 0) == DRIVE_GO);       // ejected earlier: no wait
+    CHECK(drive_step(1, 1, EJECT_RUNNING, 500, 0) == DRIVE_WAIT && drive_step(1, 1, EJECT_RUNNING, DRIVE_MOUNT_CAP_MS, 0) == DRIVE_GO);
+    CHECK(drive_step(1, 0, EJECT_DONE, 500, 0) == DRIVE_WAIT && drive_step(1, 0, EJECT_DONE, 500, DRIVE_SETTLE_MS) == DRIVE_GO);
+}
 static void test_dead_start(void) {
     CHECK(dead_at_link_check(0, 0) && dead_at_link_check(0, DEAD_START_TRIES - 1));
     CHECK(!dead_at_link_check(0, DEAD_START_TRIES) && !dead_at_link_check(1, 0));
@@ -271,7 +278,7 @@ int main(void) {
     @autoreleasepool {
         test_versions(); test_modes(); test_weak_link(); test_edid_fallback();
         test_stuck_transfers(); test_stalled_is_not_slow(); test_dead_start();
-        test_stall_count();
+        test_stall_count(); test_drive_first();
     }
     printf("%d checks, %d failed\n", ran, failed);
     return failed != 0;

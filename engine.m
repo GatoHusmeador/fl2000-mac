@@ -30,6 +30,7 @@
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
 #import <DiskArbitration/DiskArbitration.h>
+#include <sys/time.h>
 
 static int verbose = 0;
 static int io_err = 0;                 // set on any failed register access
@@ -147,6 +148,79 @@ static void hide_drive(void) {
         printf("adapter's installer drive: %s\n", done.terminationStatus ? "could not eject" : "ejected"); fflush(stdout);
     };
     if (![t launchAndReturnError:nil]) { printf("adapter's installer drive: could not eject\n"); fflush(stdout); }
+}
+
+
+// Before a start (#90): every dead start seen began just after macOS mounted this drive, and the adapter then reset when
+// the drive was ejected. So on a new attach, wait for the mount, eject, pause, and only then touch the adapter.
+#define DRIVE_MOUNT_CAP_MS 8000          // start anyway if nothing has mounted by then, or an eject still runs
+#define DRIVE_SETTLE_MS 1000             // after the eject
+enum { DRIVE_WAIT, DRIVE_EJECT, DRIVE_GO };
+enum { EJECT_NONE, EJECT_RUNNING, EJECT_DONE };
+static int drive_step(int fresh, int mounted, int eject, uint64_t waited_ms, uint64_t ejected_ms) {
+    if (eject == EJECT_RUNNING) return waited_ms >= DRIVE_MOUNT_CAP_MS ? DRIVE_GO : DRIVE_WAIT;
+    if (eject == EJECT_DONE) return ejected_ms >= DRIVE_SETTLE_MS ? DRIVE_GO : DRIVE_WAIT;
+    if (mounted) return DRIVE_EJECT;
+    return fresh && waited_ms < DRIVE_MOUNT_CAP_MS ? DRIVE_WAIT : DRIVE_GO;    // not fresh: it was ejected before
+}
+static uint64_t drive_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
+// Wall clock to the millisecond, to line these up with the macOS log.
+static void drive_log(uint64_t attached, const char *what) {
+    struct timeval tv; gettimeofday(&tv, NULL); struct tm tm; localtime_r(&tv.tv_sec, &tm);
+    printf("diag: drive %02d:%02d:%02d.%03d +%llu ms %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000),
+           attached ? (unsigned long long)(drive_ms() - attached) : 0ull, what);
+    fflush(stdout);
+}
+static uint64_t usb_entry_id(void) {                        // new on every attach, 0 = not found
+    CFMutableDictionaryRef match = IOServiceMatching("IOUSBHostDevice");
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it)) return 0;
+    uint64_t id = 0;
+    for (io_service_t d; !id && (d = IOIteratorNext(it)); IOObjectRelease(d)) {
+        NSNumber *vid = CFBridgingRelease(IORegistryEntryCreateCFProperty(d, CFSTR("idVendor"), NULL, 0));
+        NSNumber *pid = CFBridgingRelease(IORegistryEntryCreateCFProperty(d, CFSTR("idProduct"), NULL, 0));
+        if (vid.unsignedIntValue == 0x1d5c && pid.unsignedIntValue == 0x2000) IORegistryEntryGetRegistryEntryID(d, &id);
+    }
+    IOObjectRelease(it);
+    return id;
+}
+static volatile int eject_state;
+static volatile uint64_t eject_done_ms, eject_id;
+int fl_drive_clear(void) {
+    static uint64_t seen_id, attached; static int fresh, saw_disk, saw_mount, told;
+    uint64_t id = usb_entry_id();
+    if (!id) return 1;                                      // fl_start() reports a missing adapter
+    if (id != seen_id) {
+        fresh = seen_id != 0;                               // at launch the adapter may have been here for hours
+        seen_id = id; attached = drive_ms(); eject_id = id; eject_state = EJECT_NONE; saw_disk = saw_mount = told = 0;
+        drive_log(attached, fresh ? "new attach" : "adapter already attached");
+    }
+    NSString *disk = installer_disk();
+    if (disk && !saw_disk) { saw_disk = 1; drive_log(attached, "disk appeared"); }
+    int mounted = disk && disk_mounted(disk);
+    if (mounted && !saw_mount) { saw_mount = 1; drive_log(attached, "disk mounted"); }
+    uint64_t now = drive_ms();
+    int step = drive_step(fresh, mounted, eject_state, now - attached, eject_state == EJECT_DONE ? now - eject_done_ms : 0);
+    if (step == DRIVE_EJECT) {
+        NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = @[@"eject", disk];
+        t.standardOutput = [NSPipe pipe]; t.standardError = [NSPipe pipe];
+        uint64_t began = attached;
+        t.terminationHandler = ^(NSTask *done) {
+            drive_log(began, done.terminationStatus ? "eject failed" : "eject finished");
+            printf("adapter's installer drive: %s\n", done.terminationStatus ? "could not eject" : "ejected"); fflush(stdout);
+            if (eject_id == id) { eject_done_ms = drive_ms(); eject_state = EJECT_DONE; }
+        };
+        eject_state = EJECT_RUNNING;
+        drive_log(attached, "eject started");
+        if (![t launchAndReturnError:nil]) { eject_done_ms = now; eject_state = EJECT_DONE; drive_log(attached, "eject could not run"); }
+        return 0;
+    }
+    if (step == DRIVE_GO && !told) {
+        told = 1;
+        drive_log(attached, eject_state == EJECT_DONE ? "ready: ejected" : eject_state == EJECT_RUNNING ? "ready: gave up waiting for the eject"
+                            : fresh ? "ready: nothing mounted in time" : "ready: nothing to eject");
+    }
+    return step == DRIVE_GO;
 }
 
 // ---------------- EDID: the monitor's identity block, read through the adapter ----------------
@@ -1481,6 +1555,7 @@ static unsigned black_stream(uint8_t *o) {
 
 int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) {
     diag_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); diag_last = "none";
+    drive_log(0, "adapter set-up begins");
     fl_present();                                           // reads the link speed
     usb2 = link_speed > 0 && link_speed < LIBUSB_SPEED_SUPER;
     if (!strcmp(want, "auto")) want = usb2 ? "720p" : "1080p";   // USB 2.0 links: 720p60 is the default

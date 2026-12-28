@@ -46,6 +46,9 @@ const char *fl_requested_mode(void);
 int fl_start(const char *mode, enum fl_format format, char *err, size_t errlen);
 // 1 if the last start failed because the adapter stopped answering or left USB: worth a quick retry.
 int fl_usb_failed(void);
+// Ejects the adapter's installer drive before a start, so that the start does not run into macOS mounting it (#90).
+// Never blocks. Returns 1 when fl_start() may go ahead, 0 = call again shortly. Only for use while stopped.
+int fl_drive_clear(void);
 // 1 if the adapter reports a monitor on its HDMI port. Only for use while stopped.
 int fl_monitor_present(void);
 
