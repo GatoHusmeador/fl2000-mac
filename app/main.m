@@ -72,6 +72,7 @@ static NSArray *kModes, *kColorTitles;
                                                                   reason:@"Streaming frames to a USB display"];
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     self.q = dispatch_queue_create("fl2000.engine", qa);
+    fl_drive_watch();                                       // before the adapter can be plugged in (#96)
     self.state = StWaiting; self.message = @"";
     [self buildMenu];
     [self refreshUI];

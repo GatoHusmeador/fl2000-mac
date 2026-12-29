@@ -107,6 +107,13 @@ static int bridge_probe(uint32_t *id) {
 }
 // The adapter carries a small USB drive with its installers. macOS mounts it, so eject it. It is found through the USB
 // registry, never through its mounted folder: looking at files there makes macOS ask the user for access (#21).
+static int installer_media(io_service_t m) {                // is this disk the adapter's drive?
+    const IOOptionBits up = kIORegistryIterateRecursively | kIORegistryIterateParents;
+    NSNumber *vid = CFBridgingRelease(IORegistryEntrySearchCFProperty(m, kIOServicePlane, CFSTR("idVendor"), NULL, up));
+    NSNumber *pid = CFBridgingRelease(IORegistryEntrySearchCFProperty(m, kIOServicePlane, CFSTR("idProduct"), NULL, up));
+    NSNumber *size = CFBridgingRelease(IORegistryEntryCreateCFProperty(m, CFSTR("Size"), NULL, 0));
+    return vid.unsignedIntValue == 0x1d5c && pid.unsignedIntValue == 0x2000 && size.unsignedLongLongValue <= (32ull << 20);
+}
 static NSString *installer_disk(void) {                     // e.g. "disk4", or nil
     CFMutableDictionaryRef match = IOServiceMatching("IOMedia");
     CFDictionarySetValue(match, CFSTR("Whole"), kCFBooleanTrue);
@@ -114,11 +121,7 @@ static NSString *installer_disk(void) {                     // e.g. "disk4", or 
     if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it)) return nil;    // consumes match
     NSString *found = nil;
     for (io_service_t m; !found && (m = IOIteratorNext(it)); IOObjectRelease(m)) {
-        const IOOptionBits up = kIORegistryIterateRecursively | kIORegistryIterateParents;
-        NSNumber *vid = CFBridgingRelease(IORegistryEntrySearchCFProperty(m, kIOServicePlane, CFSTR("idVendor"), NULL, up));
-        NSNumber *pid = CFBridgingRelease(IORegistryEntrySearchCFProperty(m, kIOServicePlane, CFSTR("idProduct"), NULL, up));
-        NSNumber *size = CFBridgingRelease(IORegistryEntryCreateCFProperty(m, CFSTR("Size"), NULL, 0));
-        if (vid.unsignedIntValue == 0x1d5c && pid.unsignedIntValue == 0x2000 && size.unsignedLongLongValue <= (32ull << 20))
+        if (installer_media(m))
             found = CFBridgingRelease(IORegistryEntryCreateCFProperty(m, CFSTR("BSD Name"), NULL, 0));
     }
     IOObjectRelease(it);
@@ -151,18 +154,23 @@ static void hide_drive(void) {
 }
 
 
-// Before a start (#90): every dead start seen began just after macOS mounted this drive, and the adapter then reset when
-// the drive was ejected. So on a new attach, wait for the mount, eject, pause, and only then touch the adapter.
-#define DRIVE_MOUNT_CAP_MS 4000          // start anyway if nothing has mounted by then (mounts seen: under 2 s)
-#define DRIVE_EJECT_CAP_MS 30000         // and if an eject still runs by then: one took 21 s after a wake, and the adapter reset as it ended
-#define DRIVE_SETTLE_MS 1000             // after the eject
+// Before a start (#90, #96): a stream that runs while macOS is still busy with this drive can be dead from the start, or
+// the adapter drops off USB. So the app refuses the mount (fl_drive_watch): macOS asks only once it has finished reading
+// the drive, which makes the question the signal to start. A drive that is mounted anyway is ejected first.
+#define DRIVE_APPEAR_CAP_MS 4000         // no drive at all by then: start without it
+#define DRIVE_BUSY_CAP_MS 30000          // a drive macOS has not finished with: one read took 11 s after a wake
+#define DRIVE_EJECT_CAP_MS 30000         // and if an eject still runs by then: one took 21 s after a wake
+#define DRIVE_SETTLE_MS 1000             // after the eject or the refusal
 enum { DRIVE_WAIT, DRIVE_EJECT, DRIVE_GO };
 enum { EJECT_NONE, EJECT_RUNNING, EJECT_DONE };
-static int drive_step(int fresh, int mounted, int eject, uint64_t waited_ms, uint64_t ejected_ms) {
+// since_ms: time since the eject finished, or since the mount was refused.
+static int drive_step(int fresh, int present, int mounted, int refused, int eject, uint64_t waited_ms, uint64_t since_ms) {
     if (eject == EJECT_RUNNING) return waited_ms >= DRIVE_EJECT_CAP_MS ? DRIVE_GO : DRIVE_WAIT;
-    if (eject == EJECT_DONE) return ejected_ms >= DRIVE_SETTLE_MS ? DRIVE_GO : DRIVE_WAIT;
+    if (eject == EJECT_DONE) return since_ms >= DRIVE_SETTLE_MS ? DRIVE_GO : DRIVE_WAIT;
     if (mounted) return DRIVE_EJECT;
-    return fresh && waited_ms < DRIVE_MOUNT_CAP_MS ? DRIVE_WAIT : DRIVE_GO;    // not fresh: it was ejected before
+    if (refused) return since_ms >= DRIVE_SETTLE_MS ? DRIVE_GO : DRIVE_WAIT;
+    if (!fresh) return DRIVE_GO;                       // at launch: macOS finished with it long ago
+    return waited_ms < (present ? DRIVE_BUSY_CAP_MS : DRIVE_APPEAR_CAP_MS) ? DRIVE_WAIT : DRIVE_GO;
 }
 static uint64_t drive_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
 // Wall clock to the millisecond, to line these up with the macOS log.
@@ -187,6 +195,22 @@ static uint64_t usb_entry_id(void) {                        // new on every atta
 }
 static volatile int eject_state;
 static volatile uint64_t eject_done_ms, eject_id;
+static volatile uint64_t refused_ms, refused_id;
+static DADissenterRef refuse_mount(DADiskRef disk, void *context) {
+    io_service_t m = DADiskCopyIOMedia(disk);
+    int ours = m && installer_media(m);
+    if (m) IOObjectRelease(m);
+    if (!ours) return NULL;                                  // every other disk mounts as usual
+    refused_ms = drive_ms(); refused_id = usb_entry_id();
+    drive_log(0, "mount refused");
+    return DADissenterCreate(kCFAllocatorDefault, kDAReturnNotPermitted, CFSTR("The adapter's installer drive is left unmounted"));
+}
+void fl_drive_watch(void) {
+    static DASessionRef session;
+    if (session || !(session = DASessionCreate(kCFAllocatorDefault))) return;
+    DARegisterDiskMountApprovalCallback(session, NULL, refuse_mount, NULL);
+    DASessionSetDispatchQueue(session, dispatch_queue_create("fl2000.drive", NULL));
+}
 int fl_drive_clear(void) {
     static uint64_t seen_id, attached; static int fresh, saw_disk, saw_mount, told;
     uint64_t id = usb_entry_id();
@@ -201,7 +225,9 @@ int fl_drive_clear(void) {
     int mounted = disk && disk_mounted(disk);
     if (mounted && !saw_mount) { saw_mount = 1; drive_log(attached, "disk mounted"); }
     uint64_t now = drive_ms();
-    int step = drive_step(fresh, mounted, eject_state, now - attached, eject_state == EJECT_DONE ? now - eject_done_ms : 0);
+    int refused = refused_id == id;
+    uint64_t since = eject_state == EJECT_DONE ? now - eject_done_ms : refused && now > refused_ms ? now - refused_ms : 0;
+    int step = drive_step(fresh, disk != nil, mounted, refused, eject_state, now - attached, since);
     if (step == DRIVE_EJECT) {
         NSTask *t = [[NSTask alloc] init]; t.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/diskutil"]; t.arguments = @[@"eject", disk];
         t.standardOutput = [NSPipe pipe]; t.standardError = [NSPipe pipe];
@@ -219,7 +245,8 @@ int fl_drive_clear(void) {
     if (step == DRIVE_GO && !told) {
         told = 1;
         drive_log(attached, eject_state == EJECT_DONE ? "ready: ejected" : eject_state == EJECT_RUNNING ? "ready: gave up waiting for the eject"
-                            : fresh ? "ready: nothing mounted in time" : "ready: nothing to eject");
+                            : refused ? "ready: mount refused"
+                            : fresh ? (disk ? "ready: gave up waiting for macOS to finish with the drive" : "ready: no drive appeared") : "ready: nothing to eject");
     }
     return step == DRIVE_GO;
 }

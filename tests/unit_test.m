@@ -239,12 +239,16 @@ static int ticks_to_restart(void) {
     return 0;
 }
 static void test_drive_first(void) {
-    CHECK(drive_step(1, 0, EJECT_NONE, 0, 0) == DRIVE_WAIT && drive_step(1, 0, EJECT_NONE, DRIVE_MOUNT_CAP_MS, 0) == DRIVE_GO);
-    CHECK(drive_step(1, 1, EJECT_NONE, 500, 0) == DRIVE_EJECT && drive_step(0, 1, EJECT_NONE, 0, 0) == DRIVE_EJECT);
-    CHECK(drive_step(0, 0, EJECT_NONE, 0, 0) == DRIVE_GO);       // ejected earlier: no wait
-    CHECK(drive_step(1, 1, EJECT_RUNNING, 500, 0) == DRIVE_WAIT && drive_step(1, 1, EJECT_RUNNING, DRIVE_MOUNT_CAP_MS, 0) == DRIVE_WAIT);
-    CHECK(drive_step(1, 1, EJECT_RUNNING, DRIVE_EJECT_CAP_MS, 0) == DRIVE_GO);
-    CHECK(drive_step(1, 0, EJECT_DONE, 500, 0) == DRIVE_WAIT && drive_step(1, 0, EJECT_DONE, 500, DRIVE_SETTLE_MS) == DRIVE_GO);
+    // drive_step(fresh, present, mounted, refused, eject, waited_ms, since_ms)
+    CHECK(drive_step(1, 0, 0, 0, EJECT_NONE, 0, 0) == DRIVE_WAIT && drive_step(1, 0, 0, 0, EJECT_NONE, DRIVE_APPEAR_CAP_MS, 0) == DRIVE_GO);
+    CHECK(drive_step(1, 1, 0, 0, EJECT_NONE, DRIVE_APPEAR_CAP_MS, 0) == DRIVE_WAIT);    // there, but macOS still reads it
+    CHECK(drive_step(1, 1, 0, 0, EJECT_NONE, DRIVE_BUSY_CAP_MS, 0) == DRIVE_GO);
+    CHECK(drive_step(1, 1, 0, 1, EJECT_NONE, 500, 0) == DRIVE_WAIT && drive_step(1, 1, 0, 1, EJECT_NONE, 500, DRIVE_SETTLE_MS) == DRIVE_GO);
+    CHECK(drive_step(1, 1, 1, 0, EJECT_NONE, 500, 0) == DRIVE_EJECT && drive_step(0, 1, 1, 0, EJECT_NONE, 0, 0) == DRIVE_EJECT);
+    CHECK(drive_step(1, 1, 1, 1, EJECT_NONE, 500, 0) == DRIVE_EJECT);                   // refused once, mounted all the same
+    CHECK(drive_step(0, 1, 0, 0, EJECT_NONE, 0, 0) == DRIVE_GO && drive_step(0, 0, 0, 0, EJECT_NONE, 0, 0) == DRIVE_GO);
+    CHECK(drive_step(1, 1, 1, 0, EJECT_RUNNING, 500, 0) == DRIVE_WAIT && drive_step(1, 1, 1, 0, EJECT_RUNNING, DRIVE_EJECT_CAP_MS, 0) == DRIVE_GO);
+    CHECK(drive_step(1, 0, 0, 0, EJECT_DONE, 500, 0) == DRIVE_WAIT && drive_step(1, 0, 0, 0, EJECT_DONE, 500, DRIVE_SETTLE_MS) == DRIVE_GO);
 }
 static void test_dead_start(void) {
     CHECK(dead_at_link_check(0, 0) && dead_at_link_check(0, DEAD_START_TRIES - 1));
