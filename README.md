@@ -54,6 +54,8 @@ No kext or DriverKit extension, no reduced security needed.
 ## Install
 
 1. Download the zip from the [latest release](https://github.com/GatoHusmeador/fl2000-mac/releases/latest) (Apple Silicon only).
+   Tested only on the latest macOS (27). The download is built on it and may not open on older versions. We don't test
+   those and don't plan to, but you're welcome to try by building from source.
 2. Unzip it and move **FL2000 Display** to Applications.
 3. Open it. The app is ad-hoc signed and not notarised, so macOS blocks it the first time: allow it under System Settings >
    Privacy & Security > **Open Anyway**.
@@ -123,7 +125,8 @@ display). The app is ad-hoc signed, so macOS asks again after every rebuild.
 - The display is named and identified from the monitor's own **EDID** (name, size, color primaries), so macOS treats it
   like that monitor and color management matches an identical monitor on another port.
 - **Night Shift and f.lux** tints are applied to the frames (the capture is taken before any tint).
-- The adapter's built-in installer drive is ejected before the picture starts, without reading its files.
+- The adapter's built-in installer drive is left unmounted: while the app is running it refuses the mount, and starts the
+  picture once macOS has finished with the drive. A drive that is already mounted is ejected. Its files are not read.
 - Menu: status, Enable extra display, HDMI audio, When the connection is weak, Open at login, Show log
   (`~/Library/Logs/FL2000Display.log`, timestamped), Check for Updates, About, Quit.
 

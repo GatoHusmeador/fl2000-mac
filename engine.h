@@ -49,6 +49,8 @@ int fl_usb_failed(void);
 // Ejects the adapter's installer drive before a start, so that the start does not run into macOS mounting it (#90).
 // Never blocks. Returns 1 when fl_start() may go ahead, 0 = call again shortly. Only for use while stopped.
 int fl_drive_clear(void);
+// Refuses to let macOS mount the adapter's installer drive for as long as the program runs. Call once, at launch.
+void fl_drive_watch(void);
 // 1 if the adapter reports a monitor on its HDMI port. Only for use while stopped.
 int fl_monitor_present(void);
 
