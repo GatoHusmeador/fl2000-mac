@@ -36,6 +36,21 @@ test-app: $(APP)
 	/usr/libexec/PlistBuddy -c "Set :CFBundleName FL2000 Display - Test Build" -c "Set :CFBundleDisplayName FL2000 Display - Test Build" -c "Set :CFBundleIdentifier com.gatohusmeador.fl2000display.test" "$(TESTAPP)/Contents/Info.plist"
 	codesign --force --deep --sign - --identifier com.gatohusmeador.fl2000display.test "$(TESTAPP)"
 
+# The zip attached to a release. The in-app updater only accepts an app named "FL2000 Display.app" inside it, with the
+# same bundle identifier and a newer version, so the zip is unpacked and checked for that here.
+VERSION = $(shell /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" app/Info.plist)
+ZIP = FL2000-Display-$(VERSION)-macos-arm64.zip
+release-zip: $(APP)
+	rm -rf release "$(ZIP)" && mkdir -p release/stage release/check
+	ditto $(APP) "release/stage/FL2000 Display.app"
+	ditto -c -k --keepParent "release/stage/FL2000 Display.app" "$(ZIP)"
+	ditto -x -k "$(ZIP)" release/check
+	test "$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' 'release/check/FL2000 Display.app/Contents/Info.plist')" = com.gatohusmeador.fl2000display
+	test "$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'release/check/FL2000 Display.app/Contents/Info.plist')" = "$(VERSION)"
+	codesign --verify --deep --strict "release/check/FL2000 Display.app"
+	rm -rf release
+	@echo "release-zip: $(ZIP) OK"
+
 tools/probe: tools/probe.c
 	clang -O2 -Wall $(INC) $< $(LIBS) -o $@
 
@@ -59,7 +74,7 @@ tools/nightshade_status: tools/nightshade_status.m
 	clang -fobjc-arc -O2 $< -framework Foundation -o $@
 
 clean:
-	rm -rf usbdisplay engine.o $(APP) "$(TESTAPP)" tools/probe tools/i2c_id tools/nightshade_status tools/gpucomp_test tests/unit_test
+	rm -rf usbdisplay engine.o $(APP) "$(TESTAPP)" release FL2000-Display-*.zip tools/probe tools/i2c_id tools/nightshade_status tools/gpucomp_test tests/unit_test
 
 # Quick gate before a release (see TESTING.md): builds with warnings as errors,
 # and refuses test switches in the release code.

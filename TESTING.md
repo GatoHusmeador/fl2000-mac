@@ -4,7 +4,7 @@ Hardware tests need the adapter and a monitor, so they can't run in CI. This fil
 
 ## 0. Release test plan
 
-A release is cut only when every tier below has passed on the build that will ship (the exact commit, built with `make FL2000Display.app`). Write the results into the release notes or the release issue using the template at the end of this section.
+A release is cut only when every tier below has passed on the build that will ship (the exact commit, built with `make release-zip`, and the zip it makes is the one to attach). After publishing, use **Check for Updates** in the previous release and confirm that it installs the new one. Write the results into the release notes or the release issue using the template at the end of this section.
 
 | Tier | What | Who | Gate |
 |---|---|---|---|
