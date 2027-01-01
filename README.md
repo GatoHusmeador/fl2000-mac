@@ -8,8 +8,14 @@ It gives an Apple Silicon Mac an **extra external monitor** beyond the one-exter
 by doing what DisplayLink does: create a virtual display, capture it in software, and send the pixels over USB.
 No kext or DriverKit extension, no reduced security needed.
 
-> **Current release: [0.4.12](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
+> **Current release: [0.4.13](https://github.com/GatoHusmeador/fl2000-mac/releases/latest).** Proven on one adapter and one
 > Mac and used daily. Expect rough edges elsewhere. Use at your own risk: it writes registers on the adapter.
+
+## New in 0.4.13
+
+- **The adapter's installer drive is no longer mounted** (#96). The app refuses the mount and starts once macOS has finished with the drive; starting while macOS was still reading it could drop or stall the adapter.
+- **A failed register access is tried again** instead of failing the whole start, and the quick retry of a failed start now works.
+- **The log says more** about failed and recovered starts.
 
 ## New in 0.4.12
 
@@ -214,6 +220,9 @@ but did not remove it: on Windows it is mostly stable, not perfect.
 - 0.4.12 (test builds of the same changes), 1080p60 raw and compressed 720p60, one adapter with an IT66121: 13 reconnects after
   the eject change with no dead start (before it, 4 of 9 starts were dead); USB 2.0, two replugs, a sleep and wake and about
   50 minutes of streaming with no stream restart; a USB 3.0 wake after a night asleep. Not run: a 24-hour soak on the final build.
+- 0.4.13 (test build of the same code), 1080p60 raw and compressed 720p60, through a dock, one adapter with an IT66121: 10
+  replugs on USB 2.0 that all started; repeated replugs and wakes on USB 3.0 over three days with no failed start (two
+  failed register reads, both fine on the second try). Not run: a 24-hour soak.
 - Sleep/wake: a short sleep resumes within a few seconds of the Mac waking. The extra display appears only after you
   unlock.
 
