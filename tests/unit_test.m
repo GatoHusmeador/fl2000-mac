@@ -254,6 +254,9 @@ static void test_dead_start(void) {
     CHECK(dead_at_link_check(0, 0) && dead_at_link_check(0, DEAD_START_TRIES - 1));
     CHECK(!dead_at_link_check(0, DEAD_START_TRIES) && !dead_at_link_check(1, 0));
     io_err = 1; CHECK(fl_usb_failed()); io_err = 0; dev_gone = 1; CHECK(fl_usb_failed()); dev_gone = 0; CHECK(!fl_usb_failed());
+    usb_failed = 1; CHECK(fl_usb_failed()); usb_failed = 0;   // survives stop() clearing io_err: the 2 s retry
+    CHECK(!reg_retry(4, 1)); CHECK(reg_retry(LIBUSB_ERROR_IO, 1)); CHECK(reg_retry(LIBUSB_ERROR_TIMEOUT, REG_TRIES - 1));
+    CHECK(!reg_retry(LIBUSB_ERROR_IO, REG_TRIES)); CHECK(!reg_retry(LIBUSB_ERROR_NO_DEVICE, 1));
     CHECK(stuck_limit(0, 0) == DEAD_START_TICKS && stuck_limit(0, DEAD_START_TRIES) == STUCK_TICKS && stuck_limit(1, 0) == STUCK_TICKS);
     running = 1; nslots = 0; compressed = 0; drive_checked = 1; dev_gone = 0; cap_dead = 0; inflight = 0; dead_starts = 0;
     CHECK(ticks_to_restart() == DEAD_START_TICKS + 1);

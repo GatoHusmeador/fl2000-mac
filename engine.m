@@ -53,19 +53,69 @@ static libusb_context *ctx;
 #define R_USB_LPM 0x0070
 #define R_USB_CTRL 0x0078
 
+// A single failed register access used to abort the whole start, while the adapter went on taking frames (#96).
+// Each failure is now logged with enough to tell why, and tried again.
+#define REG_TRIES 4
+static const unsigned reg_wait_ms[REG_TRIES - 1] = { 2, 20, 200 };
+static int reg_retry(int r, int attempt) { return r != 4 && r != LIBUSB_ERROR_NO_DEVICE && attempt < REG_TRIES; }
+static unsigned diag_ms(void);
+static volatile unsigned long frames_done;
+static int usb_at = -1;                        // bus << 8 | address of the adapter, 0 = not there
+static unsigned reg_glitches, eject_asks;      // failed register attempts and drive eject requests, counted for the recovery line
+static unsigned fail_count, fail_glitches, fail_ejects; static uint64_t fail_since; static int fail_at; static char fail_last[160];
+static void note_failed_start(const char *why) {
+    if (!fail_count++) { fail_since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); fail_at = usb_at; fail_ejects = eject_asks; fail_glitches = reg_glitches; }
+    snprintf(fail_last, sizeof fail_last, "%s", why);
+    printf("diag: failed start %u since the last good one: %s; adapter at bus %d address %d\n", fail_count, why, usb_at >> 8, usb_at & 255);
+}
+static void note_good_start(void) {
+    if (!fail_count) return;
+    printf("diag: recovered after %u failed start(s) over %.1f s (last: %s); adapter %s (bus %d address %d, was %d/%d); "
+           "drive eject requests in between: %u; failed register attempts in between: %u\n", fail_count,
+           (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - fail_since) / 1e9, fail_last,
+           usb_at == fail_at ? "stayed on the same connection" : "came back on a new connection",
+           usb_at >> 8, usb_at & 255, fail_at >> 8, fail_at & 255, eject_asks - fail_ejects, reg_glitches - fail_glitches);
+    fail_count = 0;
+}
+static int reg_xfer(int read, uint16_t reg, unsigned char *b) {
+    int r = 0, attempt = 0;
+    for (;;) {
+        uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        r = libusb_control_transfer(h, read ? 0xC0 : 0x40, read ? 0x40 : 0x41, 0, reg, b, 4, 1000);
+        attempt++;
+        if (r == 4) break;
+        reg_glitches++;
+        fprintf(stderr, "%s 0x%04x failed (%d)\n", read ? "read" : "write", reg, r);
+        printf("diag: +%u ms register %s 0x%04x attempt %d of %d: %s after %.1f ms; %lu frames sent\n", diag_ms(),
+               read ? "read" : "write", reg, attempt, REG_TRIES, r < 0 ? libusb_error_name(r) : "short transfer",
+               (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t) / 1e6, frames_done);
+        if (!reg_retry(r, attempt)) break;
+        usleep(reg_wait_ms[attempt - 1] * 1000);
+    }
+    if (r != 4 && r != LIBUSB_ERROR_NO_DEVICE) {      // is it this register, the whole control pipe, or the video too?
+        unsigned char o[4];
+        unsigned long before = frames_done;
+        int other = libusb_control_transfer(h, 0xC0, 0x40, 0, 0x8004, o, 4, 200);
+        usleep(500000);
+        printf("diag: +%u ms after giving up: another register (0x8004) %s; %lu frames completed in the next 500 ms\n", diag_ms(),
+               other == 4 ? "answers" : other < 0 ? libusb_error_name(other) : "short transfer", frames_done - before);
+    }
+    if (attempt > 1) printf("diag: +%u ms register %s 0x%04x %s after %d attempts; %lu frames sent\n", diag_ms(),
+                            read ? "read" : "write", reg, r == 4 ? "recovered" : "gave up", attempt, frames_done);
+    fflush(stdout);
+    return r;
+}
 static uint32_t fl_rd(uint16_t reg) {
     if (io_err) return 0;
     unsigned char b[4];
-    int r = libusb_control_transfer(h, 0xC0, 0x40, 0, reg, b, 4, 1000);
-    if (r != 4) { fprintf(stderr, "read 0x%04x failed (%d)\n", reg, r); io_err = 1; return 0; }
+    if (reg_xfer(1, reg, b) != 4) { io_err = 1; return 0; }
     return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24;
 }
 static void fl_wr(uint16_t reg, uint32_t v) {
     if (io_err) return;
     if (verbose) printf("    W 0x%04x <- 0x%08x\n", reg, v);
     unsigned char b[4] = {v, v >> 8, v >> 16, v >> 24};
-    int r = libusb_control_transfer(h, 0x40, 0x41, 0, reg, b, 4, 1000);
-    if (r != 4) { fprintf(stderr, "write 0x%04x failed (%d)\n", reg, r); io_err = 1; }
+    if (reg_xfer(0, reg, b) != 4) io_err = 1;
 }
 static void fl_upd(uint16_t reg, uint32_t mask, uint32_t val) {
     uint32_t cur = fl_rd(reg);
@@ -205,10 +255,17 @@ static DADissenterRef refuse_mount(DADiskRef disk, void *context) {
     drive_log(0, "mount refused");
     return DADissenterCreate(kCFAllocatorDefault, kDAReturnNotPermitted, CFSTR("The adapter's installer drive is left unmounted"));
 }
+static DADissenterRef note_eject(DADiskRef disk, void *context) {   // logging only: whoever asks is let through
+    io_service_t m = DADiskCopyIOMedia(disk);
+    if (m && installer_media(m)) { eject_asks++; printf("diag: an eject of the installer drive was asked for\n"); fflush(stdout); }
+    if (m) IOObjectRelease(m);
+    return NULL;
+}
 void fl_drive_watch(void) {
     static DASessionRef session;
     if (session || !(session = DASessionCreate(kCFAllocatorDefault))) return;
     DARegisterDiskMountApprovalCallback(session, NULL, refuse_mount, NULL);
+    DARegisterDiskEjectApprovalCallback(session, NULL, note_eject, NULL);
     DASessionSetDispatchQueue(session, dispatch_queue_create("fl2000.drive", NULL));
 }
 int fl_drive_clear(void) {
@@ -1322,7 +1379,8 @@ static void diag_state(const char *when) {
 }
 
 static int dead_at_link_check(unsigned long done, int tries) { return !done && tries < DEAD_START_TRIES; }
-int fl_usb_failed(void) { return io_err || dev_gone; }
+static int usb_failed;                         // this start's failure, kept after stop() has cleared io_err
+int fl_usb_failed(void) { return usb_failed || io_err || dev_gone; }
 
 // ---------------- session state ----------------
 static CGVirtualDisplay *vdisplay;
@@ -1352,12 +1410,11 @@ int fl_present(void) {
         if (!libusb_get_device_descriptor(list[i], &d) && d.idVendor == 0x1d5c && d.idProduct == 0x2000) { found = 1; link_speed = libusb_get_device_speed(list[i]); bus = libusb_get_bus_number(list[i]); addr = libusb_get_device_address(list[i]); }
     }
     if (n >= 0) libusb_free_device_list(list, 1);
-    static int last_at = -1;                     // a new address means the adapter left and came back (#90)
     int at = found ? bus << 8 | addr : 0;
-    if (n >= 0 && at != last_at) {
+    if (n >= 0 && at != usb_at) {
         if (found) printf("diag: adapter on USB at bus %d address %d\n", bus, addr);
-        else if (last_at > 0) printf("diag: adapter no longer on USB\n");
-        last_at = at;
+        else if (usb_at > 0) printf("diag: adapter no longer on USB\n");
+        usb_at = at;
     }
     return found;
 }
@@ -1403,6 +1460,7 @@ static void stop(int keep_display) {
     for (int k = SET_720; k < NSET; k++)
         for (int i = 0; i < NBUF; i++) { set_gbuf[k][i] = nil; free(set_bufs[k][i]); set_bufs[k][i] = NULL; }
     cur_out = OUT_FULL; fb_possible = 0;
+    usb_failed |= io_err || dev_gone;
     if (st_h && !dev_gone) { io_err = 0; fl_upd(R_RST, 1u << 15, 1u << 15); }   // blank the output
     if (st_claimed) { libusb_release_interface(h, 0); st_claimed = 0; }
     if (st_h) { libusb_close(h); h = NULL; st_h = 0; }
@@ -1415,7 +1473,7 @@ static void stop(int keep_display) {
 void fl_stop(void) { stop(0); }
 void fl_stop_keep_display(void) { stop(1); }
 
-#define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); fl_stop(); return -1; } while (0)
+#define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); note_failed_start(err); fl_stop(); return -1; } while (0)
 
 unsigned fl_frame_size(void) { return last_size; }
 
@@ -1610,7 +1668,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
         format = link_speed >= LIBUSB_SPEED_SUPER ? FL_RGB888 : FL_COMPRESSED;
         printf("link speed %s: using %s\n", link_speed >= LIBUSB_SPEED_SUPER ? "USB 3" : "USB 2 or unknown", format == FL_RGB888 ? "24-bit raw" : "compressed");
     }
-    io_err = 0; dev_gone = 0; cap_dead = 0; running = 0; paused = 0; inflight = 0;
+    io_err = 0; usb_failed = 0; dev_gone = 0; cap_dead = 0; running = 0; paused = 0; inflight = 0;
     frames_done = stream_errors = captured = 0; stall_events = 0; latest = 0; tint_poll = 0;
     tick_reset();
     memset(users, 0, sizeof users); memset(buf_t, 0, sizeof buf_t); memset(buf_sent, 0, sizeof buf_sent);
@@ -1630,6 +1688,7 @@ int fl_start(const char *want, enum fl_format format, char *err, size_t errlen) 
 
     if (libusb_init(&ctx)) FAIL("libusb init failed");
     st_ctx = 1;
+    libusb_set_option(ctx, LIBUSB_OPTION_LOG_LEVEL, LIBUSB_LOG_LEVEL_WARNING);   // names the macOS error (#96)
     h = libusb_open_device_with_vid_pid(ctx, 0x1d5c, 0x2000);
     if (!h) FAIL("adapter not found (plugged in?)");
     st_h = 1;
@@ -1930,6 +1989,7 @@ retry_virtual_display:;
     fw_armed_at = frames_done;                       // set-up is done: a stream that is already stuck restarts at once
     printf("virtual display %u is live\n", vid); fflush(stdout);
     diag_step("set-up complete");
+    note_good_start();
     diag_state("after set-up");
     // Reading the status acknowledges the chip's reports, so that the next change sends a new one.
     mon_reports = chip_total; mon_seen = fl_rd(0x8000) & 1;
